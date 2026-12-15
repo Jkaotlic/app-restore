@@ -222,7 +222,7 @@ class FileTests(unittest.TestCase):
         self.path = os.path.join(self.dir, "ru-removed.json")
         self.apple = FakeApple({(686449807, "ru"): fixture("lookup-ru.json")})
         self.original = cc.dumps([entry(686449807, "Telegram", aliases=["ТГ"])])
-        with open(self.path, "w", encoding="utf-8") as f:
+        with open(self.path, "w", encoding="utf-8", newline="\n") as f:
             f.write(self.original)
 
     def main(self, *argv):
@@ -262,9 +262,11 @@ class FileTests(unittest.TestCase):
             self.assertEqual(f.read(), self.original.encode("utf-8"))
 
     def test_write_preserves_existing_mode_and_content(self):
-        os.chmod(self.path, 0o640)
+        if os.name != "nt":
+            os.chmod(self.path, 0o640)
         self.main("--write")
-        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o640)
+        if os.name != "nt":
+            self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o640)
         with open(self.path, encoding="utf-8") as f:
             self.assertEqual(json.load(f)[0]["status"], "back_in_store")
 

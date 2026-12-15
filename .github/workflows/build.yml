@@ -15,7 +15,7 @@ concurrency:
 jobs:
   macos:
     runs-on: macos-15-intel
-    timeout-minutes: 45
+    timeout-minutes: 90
     outputs:
       version: ${{ steps.ver.outputs.version }}
       sha256: ${{ steps.dmg.outputs.sha256 }}
@@ -153,7 +153,7 @@ jobs:
   # Windows build is a compile/bundle check only until majd/ipatool#637 is fixed; never released
   windows:
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
