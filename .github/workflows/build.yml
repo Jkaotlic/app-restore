@@ -181,12 +181,14 @@ jobs:
         shell: pwsh
         run: scripts/fetch-ipatool.ps1
 
-      - name: Tests
-        run: |
-          npm test
-          python3 -m unittest discover -s scripts -p 'test_*.py'
-          cd src-tauri
-          cargo test --locked
+      - name: Frontend tests
+        run: npm test
+
+      - name: Python tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+
+      - name: Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
 
       - name: Build msi
         run: npm run tauri build -- --bundles msi

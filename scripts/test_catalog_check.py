@@ -548,6 +548,10 @@ class FakeTLSContext:
 
     def __init__(self):
         self.sni = []
+        self.alpn_protocols = []
+
+    def set_alpn_protocols(self, protocols):
+        self.alpn_protocols = list(protocols)
 
     def wrap_socket(self, sock, server_hostname):
         self.sni.append(server_hostname)
@@ -579,6 +583,11 @@ class PublicFetchTests(unittest.TestCase):
         if ":" in address:
             return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (address, port, 0, 0))]
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))]
+
+    def test_fake_tls_context_supports_python_312_alpn(self):
+        ctx = FakeTLSContext()
+        ctx.set_alpn_protocols(["http/1.1"])
+        self.assertEqual(ctx.alpn_protocols, ["http/1.1"])
 
     def test_connection_is_pinned_to_the_single_validated_dns_answer(self):
         for url in ("https://news.example.com/a", "https://news.example.com:443/a"):

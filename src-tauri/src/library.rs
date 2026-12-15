@@ -2619,6 +2619,7 @@ mod tests {
         assert_ne!(p, part_name(&format!("{}.ipa", "ю".repeat(125))));
     }
 
+    #[cfg(unix)]
     fn copy<'a>(all: &'a [CopyInfo], bundle: &str) -> &'a CopyInfo {
         all.iter()
             .find(|c| c.bundle_id == bundle)
@@ -2735,6 +2736,7 @@ mod tests {
         assert_eq!(lib.all_copies(), all_sorted(lib.all_copies()));
     }
 
+    #[cfg(unix)]
     fn all_sorted(mut v: Vec<CopyInfo>) -> Vec<CopyInfo> {
         v.sort_by(|a, b| a.path.cmp(&b.path));
         v

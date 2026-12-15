@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 /// Сервис наших снимков в Keychain / Credential Manager.
 pub const SNAPSHOT_SERVICE: &str = "app-restore.session";
 /// Где ipatool держит вход на Mac (99designs/keyring, бэкенд keychain).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const IPATOOL_SERVICE: &str = "ipatool-auth.service";
 pub const IPATOOL_KEY: &str = "account";
 /// Кусок снимка в Credential Manager (предел записи 2560 байт).
@@ -1267,8 +1268,14 @@ pub(crate) mod fake {
         pub write_hang: Mutex<Option<std::time::Duration>>,
     }
     fn take(n: &AtomicU32) -> bool {
-        n.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
-            .is_ok()
+        let mut cur = n.load(Ordering::SeqCst);
+        while let Some(next) = cur.checked_sub(1) {
+            match n.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+        false
     }
     impl MemAuth {
         pub fn state(&self) -> Raw {
