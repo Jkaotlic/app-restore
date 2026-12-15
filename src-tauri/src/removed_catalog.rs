@@ -1,4 +1,3 @@
-
 //! Каталог приложений, удалённых из российского App Store. Они не видны в `list-purchases`,
 //! поэтому права проверяются по trackId (`Session::owns`), а скачивание идёт через `download -i`.
 use crate::errors::AppError;
@@ -7,7 +6,8 @@ use serde::Deserialize;
 use std::path::Path;
 use std::time::Duration;
 
-pub const CATALOG_URL: &str = "https://raw.githubusercontent.com/Jkaotlic/app-restore/main/catalog/ru-removed.json";
+pub const CATALOG_URL: &str =
+    "https://raw.githubusercontent.com/Jkaotlic/app-restore/main/catalog/ru-removed.json";
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct RemovedApp {
@@ -54,7 +54,9 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BODY: usize = 1024 * 1024;
 
 fn err(detail: String) -> AppError {
-    AppError::Unknown { detail: format!("каталог удалённых приложений: {detail}") }
+    AppError::Unknown {
+        detail: format!("каталог удалённых приложений: {detail}"),
+    }
 }
 
 fn valid_color(c: &str) -> bool {
@@ -87,7 +89,10 @@ pub fn load_removed(json: &str) -> Result<Vec<RemovedApp>, AppError> {
         if a.source.trim().is_empty() {
             return Err(err(format!("{id}: пустой source")));
         }
-        if let Some(st) = &a.status && st != "removed" && st != "back_in_store" {
+        if let Some(st) = &a.status
+            && st != "removed"
+            && st != "back_in_store"
+        {
             return Err(err(format!("{id}: неизвестный status «{st}»")));
         }
     }
@@ -111,16 +116,20 @@ pub async fn fetch_catalog(fetch: &dyn Fetch, cache_path: &Path) -> Vec<RemovedA
     fetch_catalog_with(fetch, cache_path, FETCH_TIMEOUT).await
 }
 
-async fn fetch_catalog_with(fetch: &dyn Fetch, cache_path: &Path, timeout: Duration) -> Vec<RemovedApp> {
+async fn fetch_catalog_with(
+    fetch: &dyn Fetch,
+    cache_path: &Path,
+    timeout: Duration,
+) -> Vec<RemovedApp> {
     let fallback = bundled();
     let n = fallback.len();
     if let Ok(Ok(body)) = tokio::time::timeout(timeout, fetch.get(CATALOG_URL)).await
         && let Some(apps) = accept(&body, n)
     {
-        if let Some(dir) = cache_path.parent() {
-            let _ = tokio::fs::create_dir_all(dir).await;
-        }
-        let _ = tokio::fs::write(cache_path, &body).await;
+        let cache = cache_path.to_path_buf();
+        let bytes = body.into_bytes();
+        let _ = tokio::task::spawn_blocking(move || crate::accounts::write_atomic(&cache, &bytes))
+            .await;
         return with_bundled(apps, fallback);
     }
     cached_or_bundled(cache_path, fallback).await
@@ -133,11 +142,16 @@ pub async fn cached_catalog(cache_path: &Path) -> Option<Vec<RemovedApp>> {
 }
 
 async fn cached_or_bundled(cache_path: &Path, fallback: Vec<RemovedApp>) -> Vec<RemovedApp> {
-    from_cache(cache_path, fallback).await.unwrap_or_else(|fallback| fallback)
+    from_cache(cache_path, fallback)
+        .await
+        .unwrap_or_else(|fallback| fallback)
 }
 
 /// Годный кэш, дополненный записями `fallback`; без кэша — `Err(fallback)`.
-async fn from_cache(cache_path: &Path, fallback: Vec<RemovedApp>) -> Result<Vec<RemovedApp>, Vec<RemovedApp>> {
+async fn from_cache(
+    cache_path: &Path,
+    fallback: Vec<RemovedApp>,
+) -> Result<Vec<RemovedApp>, Vec<RemovedApp>> {
     if let Ok(cached) = tokio::fs::read_to_string(cache_path).await
         && let Some(apps) = accept(&cached, fallback.len())
     {
@@ -147,11 +161,19 @@ async fn from_cache(cache_path: &Path, fallback: Vec<RemovedApp>) -> Result<Vec<
 }
 
 fn with_bundled(mut apps: Vec<RemovedApp>, fallback: Vec<RemovedApp>) -> Vec<RemovedApp> {
-    let positions: std::collections::HashMap<_, _> = apps.iter().enumerate().map(|(i, a)| (a.track_id, i)).collect();
+    let positions: std::collections::HashMap<_, _> = apps
+        .iter()
+        .enumerate()
+        .map(|(i, a)| (a.track_id, i))
+        .collect();
     for entry in fallback {
         if let Some(&index) = positions.get(&entry.track_id) {
             for alias in entry.aliases {
-                if !apps[index].aliases.contains(&alias) {
+                if !apps[index]
+                    .aliases
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&alias))
+                {
                     apps[index].aliases.push(alias);
                 }
             }
@@ -189,10 +211,23 @@ mod tests {
     fn bundled_entries_all_have_a_known_category() {
         for a in bundled() {
             let c = a.category.as_deref();
-            assert!(matches!(c, Some("bank" | "social" | "travel" | "other")), "{}: {c:?}", a.track_id);
+            assert!(
+                matches!(c, Some("bank" | "social" | "travel" | "other")),
+                "{}: {c:?}",
+                a.track_id
+            );
         }
-        let by_id = |id: i64| bundled().into_iter().find(|a| a.track_id == id).unwrap().category();
-        assert_eq!((by_id(492224193), by_id(564177498), by_id(1195015982)), ("bank", "social", "travel"));
+        let by_id = |id: i64| {
+            bundled()
+                .into_iter()
+                .find(|a| a.track_id == id)
+                .unwrap()
+                .category()
+        };
+        assert_eq!(
+            (by_id(492224193), by_id(564177498), by_id(1195015982)),
+            ("bank", "social", "travel")
+        );
     }
 
     #[test]
@@ -203,7 +238,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!((apps[0].ipad_only, apps[1].ipad_only), (false, true));
-        let vk_hd = bundled().into_iter().find(|a| a.track_id == 656485245).expect("ВКонтакте для iPad в каталоге");
+        let vk_hd = bundled()
+            .into_iter()
+            .find(|a| a.track_id == 656485245)
+            .expect("ВКонтакте для iPad в каталоге");
         assert!(vk_hd.ipad_only);
         assert_eq!(bundled().iter().filter(|a| a.ipad_only).count(), 1);
     }
@@ -212,7 +250,14 @@ mod tests {
     fn bundled_catalog_has_mandatory_entries() {
         let c = bundled();
         let sber = c.iter().find(|a| a.track_id == 492224193).unwrap();
-        assert_eq!((sber.name.as_str(), sber.letter.as_str(), sber.color.as_str()), ("СберБанк Онлайн", "С", "#21A038"));
+        assert_eq!(
+            (
+                sber.name.as_str(),
+                sber.letter.as_str(),
+                sber.color.as_str()
+            ),
+            ("СберБанк Онлайн", "С", "#21A038")
+        );
         assert_eq!(sber.aliases, ["Сбербанк", "СБОЛ"]);
         let dk = c.iter().find(|a| a.track_id == 1660762523).unwrap();
         assert_eq!(dk.name, "ДКлик");
@@ -229,7 +274,10 @@ mod tests {
 
     #[test]
     fn bad_json_is_error_and_ids_unique() {
-        assert!(matches!(load_removed("{oops"), Err(crate::errors::AppError::Unknown { .. })));
+        assert!(matches!(
+            load_removed("{oops"),
+            Err(crate::errors::AppError::Unknown { .. })
+        ));
         let mut ids: Vec<_> = bundled().iter().map(|a| a.track_id).collect();
         ids.sort();
         ids.dedup();
@@ -240,7 +288,9 @@ mod tests {
     use std::sync::Mutex;
 
     fn app(id: i64) -> String {
-        format!(r##"{{"track_id":{id},"name":"A{id}","letter":"A","color":"#112233","source":"s"}}"##)
+        format!(
+            r##"{{"track_id":{id},"name":"A{id}","letter":"A","color":"#112233","source":"s"}}"##
+        )
     }
     fn one(field_json: &str) -> String {
         format!("[{field_json}]")
@@ -253,9 +303,18 @@ mod tests {
         assert!(load_removed(&one(&app(1).replace("\"A1\"", "\"\""))).is_err());
         assert!(load_removed(&one(&app(1).replace("#112233", "112233"))).is_err());
         assert!(load_removed(&one(&app(1).replace("#112233", "#12345G"))).is_err());
-        assert!(load_removed(&one(&app(1).replace("\"letter\":\"A\"", "\"letter\":\"\""))).is_err());
-        assert!(load_removed(&one(&app(1).replace("\"letter\":\"A\"", "\"letter\":\"ABCD\""))).is_err());
-        assert!(load_removed(&one(&app(1).replace("\"source\":\"s\"", "\"source\":\"\""))).is_err());
+        assert!(
+            load_removed(&one(&app(1).replace("\"letter\":\"A\"", "\"letter\":\"\""))).is_err()
+        );
+        assert!(
+            load_removed(&one(
+                &app(1).replace("\"letter\":\"A\"", "\"letter\":\"ABCD\"")
+            ))
+            .is_err()
+        );
+        assert!(
+            load_removed(&one(&app(1).replace("\"source\":\"s\"", "\"source\":\"\""))).is_err()
+        );
         assert!(load_removed(&one(&app(0))).is_err());
         assert!(load_removed(&one(&app(-5))).is_err());
     }
@@ -267,7 +326,10 @@ mod tests {
         assert_eq!(c[0].status.as_deref(), Some("back_in_store"));
         assert_eq!(c[0].seller.as_deref(), Some("X LLC"));
         assert!(!c[0].disguised);
-        assert!(load_removed(&j.replace("\"future\"", "\"disguised\":true,\"future\"")).unwrap()[0].disguised);
+        assert!(
+            load_removed(&j.replace("\"future\"", "\"disguised\":true,\"future\"")).unwrap()[0]
+                .disguised
+        );
         let bad = j.replace("back_in_store", "gone");
         assert!(load_removed(&bad).is_err());
         assert!(load_removed(&app(1)).is_err()); // не массив
@@ -289,7 +351,10 @@ mod tests {
     }
     impl FakeFetch {
         fn new(mode: Mode) -> Self {
-            Self { mode: Mutex::new(mode), calls: Mutex::new(vec![]) }
+            Self {
+                mode: Mutex::new(mode),
+                calls: Mutex::new(vec![]),
+            }
         }
         fn set(&self, mode: Mode) {
             *self.mode.lock().unwrap() = mode;
@@ -335,7 +400,9 @@ mod tests {
         let n = bundled().len();
         let cases = [
             Mode::Err(AppError::AppleUnavailable { status: Some(500) }),
-            Mode::Err(AppError::Unknown { detail: "HTTP 404".into() }),
+            Mode::Err(AppError::Unknown {
+                detail: "HTTP 404".into(),
+            }),
             Mode::Body("<html>not json".into()),
             Mode::Body(catalog_of(1)),
             Mode::Body(catalog_of(n * 4 / 5 - 1)),
@@ -375,7 +442,11 @@ mod tests {
         fetch_catalog(&f, &cache_in(&dir)).await;
         f.set(Mode::Err(AppError::AppleUnavailable { status: None }));
         let got = fetch_catalog(&f, &cache_in(&dir)).await;
-        assert_eq!(got.len(), 2 * n + 1, "кэш плюс вшитые записи, которых в нём нет");
+        assert_eq!(
+            got.len(),
+            2 * n + 1,
+            "кэш плюс вшитые записи, которых в нём нет"
+        );
         assert_eq!(got[0].track_id, 1_000_001);
         std::fs::write(cache_in(&dir), "garbage").unwrap();
         assert_eq!(fetch_catalog(&f, &cache_in(&dir)).await, bundled());
@@ -394,7 +465,10 @@ mod tests {
     fn bundled_has_confirmed_sellers() {
         let c = bundled();
         let seller = |id: i64| c.iter().find(|a| a.track_id == id).unwrap().seller.clone();
-        assert_eq!(seller(1143031400).as_deref(), Some("Центр недвижимости от Сбербанка"));
+        assert_eq!(
+            seller(1143031400).as_deref(),
+            Some("Центр недвижимости от Сбербанка")
+        );
         assert_eq!(seller(564177498).as_deref(), Some("V Kontakte OOO"));
         assert!(c.iter().filter(|a| a.seller.is_some()).count() >= 10);
     }
@@ -410,7 +484,10 @@ mod tests {
         let f = FakeFetch::new(Mode::Err(AppError::AppleUnavailable { status: None }));
         let got = fetch_catalog(&f, &cache_in(&dir)).await;
         assert_eq!(got[0].name, "Из кэша", "поля из кэша главнее");
-        assert!(got.iter().any(|a| a.track_id == dropped), "запись только во вшитой копии не теряется");
+        assert!(
+            got.iter().any(|a| a.track_id == dropped),
+            "запись только во вшитой копии не теряется"
+        );
         assert!(got.iter().any(|a| a.track_id == 4_000_001));
         assert_eq!(got.len(), bundled().len() + 1);
         let mut ids: Vec<_> = got.iter().map(|a| a.track_id).collect();
@@ -430,6 +507,32 @@ mod tests {
         assert_eq!(&before[..fresh.len()], &fresh[..]);
         assert_eq!(before.len(), 2 * n + 1, "кэш плюс вшитые записи");
         std::fs::write(cache_in(&dir), "garbage").unwrap();
-        assert_eq!(cached_catalog(&cache_in(&dir)).await, None, "битый кэш — сравнивать не с чем");
+        assert_eq!(
+            cached_catalog(&cache_in(&dir)).await,
+            None,
+            "битый кэш — сравнивать не с чем"
+        );
+    }
+
+    #[test]
+    fn with_bundled_deduplicates_aliases_case_insensitively() {
+        let mut net = bundled();
+        let target = net[0].track_id;
+        let alias = net[0]
+            .aliases
+            .first()
+            .cloned()
+            .expect("bundled entry with alias");
+        net[0].aliases = vec![alias.to_lowercase()];
+        let merged = with_bundled(net, bundled());
+        let entry = merged.iter().find(|a| a.track_id == target).unwrap();
+        assert_eq!(
+            entry
+                .aliases
+                .iter()
+                .filter(|a| a.eq_ignore_ascii_case(&alias))
+                .count(),
+            1
+        );
     }
 }

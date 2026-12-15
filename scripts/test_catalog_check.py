@@ -5,6 +5,8 @@ import io
 import json
 import os
 import shutil
+import socket
+import ssl
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -252,6 +254,29 @@ class FileTests(unittest.TestCase):
         self.main("--write")
         self.assertEqual(os.stat(self.path).st_mtime, 1)  # без изменений файл не переписывается
 
+    def test_injected_replace_failure_preserves_original_bytes(self):
+        with patch.object(cc.os, "replace", side_effect=OSError("injected replace failure")):
+            with self.assertRaisesRegex(OSError, "injected replace failure"):
+                self.main("--write")
+        with open(self.path, "rb") as f:
+            self.assertEqual(f.read(), self.original.encode("utf-8"))
+
+    def test_write_preserves_existing_mode_and_content(self):
+        os.chmod(self.path, 0o640)
+        self.main("--write")
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o640)
+        with open(self.path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)[0]["status"], "back_in_store")
+
+    def test_atomic_write_new_file_uses_normal_creation_mode(self):
+        path = os.path.join(self.dir, "new-catalog.json")
+        mask = os.umask(0)
+        os.umask(mask)
+        cc.atomic_write(path, "new catalog\n")
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o666 & ~mask)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "new catalog\n")
+
     def test_ignore_file_next_to_catalog_is_read(self):
         self.apple = FakeApple(searches={"Telegram": fixture("search-ru-telegram.json")})
         with open(self.path, "w", encoding="utf-8") as f:
@@ -491,6 +516,154 @@ class NewsTests(unittest.TestCase):
         self.assertEqual((res.candidates, res.errors), ([], []))
         self.assertNotIn("## ", res.report)
 
+class FakeSocket:
+    def __init__(self, response):
+        self.response = response
+        self.connected_to = None
+        self.sent = b""
+
+    def settimeout(self, timeout):
+        self.timeout = timeout
+
+    def connect(self, address):
+        self.connected_to = address
+
+    def setsockopt(self, *args):
+        pass
+
+    def sendall(self, data):
+        self.sent += data
+
+    def makefile(self, mode):
+        return io.BytesIO(self.response)
+
+    def close(self):
+        pass
+
+
+class FakeTLSContext:
+    check_hostname = True
+    verify_mode = ssl.CERT_REQUIRED
+    post_handshake_auth = None
+
+    def __init__(self):
+        self.sni = []
+
+    def wrap_socket(self, sock, server_hostname):
+        self.sni.append(server_hostname)
+        return sock
+
+
+HTTP_OK = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+
+
+class PublicFetchTests(unittest.TestCase):
+    def fake_fetch(self, url, resolver, responses=(HTTP_OK,), sockets=None):
+        sockets = [] if sockets is None else sockets
+        context = FakeTLSContext()
+
+        def socket_factory(*args):
+            sock = FakeSocket(responses[len(sockets)])
+            sockets.append(sock)
+            return sock
+
+        with patch.object(cc.socket, "getaddrinfo", resolver), \
+                patch.object(cc.socket, "socket", socket_factory), \
+                patch.object(ssl, "create_default_context", return_value=context), \
+                patch.object(ssl, "_create_default_https_context", return_value=context):
+            body = cc.fetch_article(url, sleep=lambda s: None, resolver=resolver)
+        return body, sockets, context
+
+    @staticmethod
+    def answer(address, port=443):
+        if ":" in address:
+            return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (address, port, 0, 0))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))]
+
+    def test_connection_is_pinned_to_the_single_validated_dns_answer(self):
+        for url in ("https://news.example.com/a", "https://news.example.com:443/a"):
+            resolutions = []
+
+            def resolver(host, port, *args, **kwargs):
+                resolutions.append(host)
+                # A preflight-only implementation makes an unchecked second lookup and connects to loopback.
+                return self.answer("8.8.8.8" if len(resolutions) == 1 else "127.0.0.1", port)
+
+            with self.subTest(url=url):
+                body, sockets, context = self.fake_fetch(url, resolver)
+                self.assertEqual(body, "ok")
+                self.assertEqual([s.connected_to[0] for s in sockets], ["8.8.8.8"])
+                self.assertEqual(resolutions, ["news.example.com"])
+                self.assertEqual(context.sni, ["news.example.com"])
+                self.assertTrue(context.check_hostname)
+                self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+                self.assertRegex(sockets[0].sent, br"\r\nHost: news\.example\.com(?::443)?\r\n")
+                self.assertNotIn(b"Host: 8.8.8.8", sockets[0].sent)
+
+    def test_each_retry_resolves_once_and_connects_only_to_validated_ip(self):
+        resolutions = []
+
+        def resolver(host, port, *args, **kwargs):
+            resolutions.append(host)
+            return self.answer("8.8.8.8", port)
+
+        unavailable = b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        body, sockets, _ = self.fake_fetch("https://news.example.com/a", resolver, (unavailable, HTTP_OK))
+        self.assertEqual(body, "ok")
+        self.assertEqual(resolutions, ["news.example.com", "news.example.com"])
+        self.assertEqual([s.connected_to[0] for s in sockets], ["8.8.8.8", "8.8.8.8"])
+
+    def test_redirect_destination_uses_pinned_validated_connection(self):
+        resolutions = []
+        sockets = []
+
+        def resolver(host, port, *args, **kwargs):
+            resolutions.append(host)
+            return self.answer("127.0.0.1" if host == "private.example.com" else "8.8.8.8", port)
+
+        redirect = (b"HTTP/1.1 302 Found\r\nLocation: https://private.example.com/landing\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+        with self.assertRaisesRegex(ValueError, "публичным"):
+            self.fake_fetch("https://news.example.com/a", resolver, (redirect, HTTP_OK), sockets)
+        self.assertEqual(resolutions, ["news.example.com", "private.example.com"])
+        self.assertEqual([s.connected_to[0] for s in sockets], ["8.8.8.8"])
+
+    def test_non_https_and_non_443_ports_are_rejected_before_dns(self):
+        def resolver(host, port, *args, **kwargs):
+            self.fail("invalid URL reached DNS")
+
+        for url in ("http://news.example.com/a", "https://news.example.com:80/a",
+                    "https://news.example.com:8443/a", "file:///etc/passwd"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                self.fake_fetch(url, resolver)
+
+    def test_non_public_dns_answers_are_rejected_before_connect(self):
+        addresses = ("127.0.0.1", "10.0.0.8", "192.168.1.8", "169.254.1.8", "224.0.0.1", "0.0.0.0",
+                     "::1", "fc00::1", "fe80::1", "ff02::1", "::")
+        for address in addresses:
+            sockets = []
+
+            def resolver(host, port, *args, _address=address, **kwargs):
+                return self.answer(_address, port)
+
+            with self.subTest(address=address), self.assertRaises(ValueError):
+                self.fake_fetch("https://news.example.com/a", resolver, sockets=sockets)
+            self.assertEqual(sockets, [])
+
+    def test_redirect_handler_validates_every_destination(self):
+        request = cc.urllib.request.Request("https://news.example.com/a")
+
+        def reject(destination):
+            raise ValueError("blocked redirect destination")
+
+        with self.assertRaisesRegex(ValueError, "blocked redirect destination"):
+            cc._PublicHTTPSRedirectHandler(reject).redirect_request(request, None, 302, "Found", {},
+                                                                   "https://private.example.com/landing")
+        redirected = cc._PublicHTTPSRedirectHandler(lambda destination: None).redirect_request(
+            request, None, 302, "Found", {}, "https://news.example.com:443/next")
+        self.assertEqual(redirected.full_url, "https://news.example.com:443/next")
+
+
 class HardeningTests(unittest.TestCase):
     def test_apple_ids_ignore_query_refs_developer_and_glued_suffix(self):
         self.assertEqual(cc.apple_ids("https://apps.apple.com/ru/app/x?ref=https://evil.example.com/p/id999"), [])
@@ -541,6 +714,19 @@ class HardeningTests(unittest.TestCase):
     def test_workflow_has_timeout(self):
         with open(os.path.join(HERE, "..", ".github", "workflows", "catalog-check.yml"), encoding="utf-8") as f:
             self.assertIn("timeout-minutes: 30", f.read())
+
+    def test_ambiguous_short_hardware_terms_do_not_trigger_false_matches(self):
+        max_app = entry(6739530834, "MAX", aliases=["МАКС", "Мессенджер MAX"], disguised=True)
+        feed = rss(
+            ("Обзор iPhone 17 Pro Max и AirPods Max", ART, FRESH, ""),
+            ("Новый Мессенджер MAX вышел", ART + "2", FRESH, ""),
+        )
+        res, web, _ = news([max_app], {FEED: feed, ART: article(1111), ART + "2": article(2222)})
+        self.assertEqual(web.calls, [FEED, ART + "2"])
+        self.assertEqual([c["track_id"] for c in res.candidates], [2222])
+        self.assertFalse(cc._name_matches("HBO Max", ["MAX", "МАКС", "Мессенджер MAX"]))
+        self.assertTrue(cc._name_matches("MAX", ["MAX", "МАКС"]))
+        self.assertTrue(cc._name_matches("Мессенджер МАКС", ["MAX", "МАКС"]))
 
 
 class NewsMainTests(unittest.TestCase):

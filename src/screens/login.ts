@@ -1,15 +1,15 @@
-import { asUiError, call, go, refreshSidebar, register, safe, state, targetPhone } from "../app";
+import { asUiError, call, go, go_if_current, navigationToken, register, safe, setAccount, state, targetPhone } from "../app";
 import { h } from "../dom";
 import { offersSkipSave, skipSaveNote } from "../copies";
 import { listen } from "@tauri-apps/api/event";
-import { CODE_HINT, CODE_MISSING_AFTER_S, CODE_REJECTED_TEXT, PASSWORD_NOTE, codeStepText, LOGIN_SLOW_AFTER_S, RESEND_AFTER_S, resendLabel, afterLoginScreen, errorText, loginNote as waitText, sameFromMatch } from "../labels";
+import { CODE_HINT, CODE_MISSING_AFTER_S, CODE_REJECTED_TEXT, PASSWORD_NOTE, codeStepText, LOGIN_SLOW_AFTER_S, RESEND_AFTER_S, resendLabel, afterLoginScreen, errorText, loginNote as waitText } from "../labels";
 import type { LoginDto } from "../types";
-import { resetForAccount } from "./accounts";
 import { checkAccount } from "./phone";
 
 const DIGITS = 6;
 
 register("login", () => {
+  const mounted = navigationToken();
   const email = h("input", {
     class: "input",
     attrs: { type: "email", autocomplete: "username", spellcheck: "false", autofocus: true, placeholder: "name@example.com" },
@@ -191,21 +191,16 @@ register("login", () => {
       done();
       password.value = "";
       const acc = { email: res.email, name: res.name };
-      for (const id of res.dropped) state.jobs.delete(id);
-      // другой Apple ID: галочки и ответы прошлого не годятся (ждущие задания остаются)
-      if (state.account && state.account.email.toLowerCase() !== acc.email.toLowerCase()) resetForAccount([]);
       state.addingAccount = false;
-      state.account = acc;
       state.loginPrefill = null;
+      setAccount(acc, res.dropped);
       state.accountMatch = null;
-      refreshSidebar();
       const switched = state.switchedAccount;
       state.switchedAccount = false;
       const phone = targetPhone();
       // права и строки «Выбора» уже по новому аккаунту; телефон тот же — проверяем совпадение
       const m = switched && phone ? await checkAccount(phone.udid) : null;
-      if (m) state.sameAppleId = sameFromMatch(m);
-      go(afterLoginScreen(switched, m));
+      go_if_current(mounted, afterLoginScreen(switched, m));
       return;
     } catch (err) {
       done();

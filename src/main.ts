@@ -1,6 +1,6 @@
 // Запуск: события Rust → общее состояние → текущий экран.
 import { listen } from "@tauri-apps/api/event";
-import { call, currentScreen, go, refreshSidebar, sessionChecked, startScreen, state } from "./app";
+import { call, currentScreen, go, refreshSidebar, sessionChecked, setAccount, startScreen, state } from "./app";
 import { dropMessages, mergePending } from "./drop";
 import { rememberHistory } from "./history";
 import { h } from "./dom";
@@ -54,11 +54,15 @@ async function wire(): Promise<void> {
   });
   await listen<PurchasesProgress>("purchases_progress", ({ payload }) => currentScreen()?.onPurchasesProgress?.(payload));
   await listen<RowsDto>("purchases", ({ payload }) => currentScreen()?.onPurchases?.(payload));
-  await listen<HistoryProgress>("history_progress", ({ payload }) => currentScreen()?.onHistoryProgress?.(payload));
+  await listen<HistoryProgress>("history_progress", ({ payload }) => {
+    const expected = payload.account?.trim().toLowerCase() ?? null;
+    const actual = state.account?.email.trim().toLowerCase() ?? null;
+    if (payload.account !== undefined && expected !== actual) return;
+    currentScreen()?.onHistoryProgress?.(payload);
+  });
   // итог истории — в состояние программы: не теряется, если «Выбор» сейчас не открыт
   await listen<HistoryOutcome>("history", ({ payload }) => {
-    if ((payload.email ?? "").trim().toLowerCase() !== (state.account?.email ?? "").trim().toLowerCase()) return;
-    state.history = rememberHistory(state.history, state.account?.email ?? null, payload.rows);
+    state.history = rememberHistory(state.history, payload);
     currentScreen()?.onHistory?.(payload);
   });
   // окно Связки ключей macOS ждёт ответа (вход, снимок после входа, смена Apple ID); null — всё
@@ -68,9 +72,7 @@ async function wire(): Promise<void> {
   });
   // вход ipatool определился после шага со Связкой ключей, который доделывался в фоне
   await listen<Account | null>("account", ({ payload }) => {
-    state.account = payload;
-    refreshSidebar();
-    currentScreen()?.onAccount?.();
+    setAccount(payload);
   });
   await listen<PhonesEvent>("phones", ({ payload }) => {
     state.phones = payload.phones;
@@ -86,9 +88,9 @@ async function boot(): Promise<void> {
   if (first) go("warning");
   else document.getElementById("app")!.replaceChildren(h("p", { class: "loading body", text: "Открываем…" }));
   try {
-    state.account = await call<Account | null>("session_info");
+    setAccount(await call<Account | null>("session_info"));
   } catch {
-    state.account = null;
+    setAccount(null);
   }
   sessionChecked();
   if (first) refreshSidebar();

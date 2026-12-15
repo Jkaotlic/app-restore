@@ -43,8 +43,8 @@ export function isFinished(s: JobDto, downloadOnly = false): boolean {
   return s.kind === "installed" || s.kind === "failed" || (downloadOnly && s.kind === "saved");
 }
 
-/** Строка на экране «Готово». С другим Apple ID говорим, в какой ID войти при первом запуске. */
-export function doneText(s: JobDto, fromSaved: string | null, sameAppleId: boolean | null, _email: string | null, downloadOnly = false, left?: number): string {
+/** Строка на экране «Готово». С другим Apple ID подсказываем отменить запрос чужого входа. */
+export function doneText(s: JobDto, fromSaved: string | null, sameAppleId: boolean | null, downloadOnly = false, left?: number): string {
   const base = jobView(s, fromSaved, downloadOnly, left).text;
   if (s.kind !== "installed" || sameAppleId !== false) return base;
   return `${base}. Если iPhone просит чужой Apple ID, отмените запрос.`;
@@ -71,7 +71,7 @@ export function chooserNote(phones: PhoneDto[]): string | null {
 }
 
 /** Ответ «Нет, другой» на вопрос про Apple ID. */
-export function otherIdText(_email: string | null): string {
+export function otherIdText(): string {
   return "Можно перенести копию на этот iPhone. Если при запуске он запросит пароль или код покупателя, отмените запрос.";
 }
 
@@ -98,8 +98,8 @@ export function askAppleIdOnDone(withPhone: boolean, sameAppleId: boolean | null
 /** Что показать на шаге iPhone про Apple ID: ничего, прежний вопрос или предупреждение. */
 export type AccountBlock = { kind: "none" } | { kind: "question" } | { kind: "different"; text: string };
 
-/** `m` — итог `phone_account`; null — ещё не проверяли. `program` — Apple ID в программе. */
-export function accountBlock(m: AccountMatchDto | null, _program: string | null): AccountBlock {
+/** `m` — итог `phone_account`; null — ещё не проверяли. */
+export function accountBlock(m: AccountMatchDto | null): AccountBlock {
   if (m?.kind === "same") return { kind: "none" };
   if (m?.kind === "different") {
     return {

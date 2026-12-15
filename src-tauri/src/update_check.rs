@@ -3,13 +3,18 @@
 //! а выпуски 0.3.x опубликованы именно так.
 use crate::lookup::Fetch;
 
-pub const RELEASES_URL: &str = "https://api.github.com/repos/Jkaotlic/app-restore/releases?per_page=20";
+pub const RELEASES_URL: &str =
+    "https://api.github.com/repos/Jkaotlic/app-restore/releases?per_page=20";
 
 /// `MAJOR.MINOR.PATCH` с необязательной `v` впереди. Предрелизы и мусор дают `None`.
 fn parse(v: &str) -> Option<(u64, u64, u64)> {
     let v = v.trim();
     let v = v.strip_prefix('v').unwrap_or(v);
-    let mut it = v.split('.').map(|p| (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())).then(|| p.parse().ok()).flatten());
+    let mut it = v.split('.').map(|p| {
+        (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| p.parse().ok())
+            .flatten()
+    });
     let (a, b, c) = (it.next()??, it.next()??, it.next()??);
     it.next().is_none().then_some((a, b, c))
 }
@@ -50,7 +55,10 @@ mod tests {
         assert!(!is_newer("v0.1.2", "0.1.3"));
         assert!(is_newer("0.1.10", "0.1.9"), "сравнение чисел, не строк");
         assert!(is_newer("v1.0.0", "0.9.9"));
-        assert!(!is_newer("v0.2.0-beta.1", "0.1.3"), "предрелиз не предлагаем");
+        assert!(
+            !is_newer("v0.2.0-beta.1", "0.1.3"),
+            "предрелиз не предлагаем"
+        );
         assert!(!is_newer("v0.2", "0.1.3"));
         assert!(!is_newer("v0.2.0", "garbage"));
     }
@@ -66,13 +74,28 @@ mod tests {
 
     #[tokio::test]
     async fn check_returns_tag_only_when_newer() {
-        let one = |t: &str| Ok(format!(r#"[{{"tag_name":"{t}","name":"x","draft":false,"prerelease":true}}]"#));
-        assert_eq!(check(&F(one("v0.2.0")), "0.1.0").await, Some("v0.2.0".into()), "предрелиз GitHub — наш обычный выпуск");
+        let one = |t: &str| {
+            Ok(format!(
+                r#"[{{"tag_name":"{t}","name":"x","draft":false,"prerelease":true}}]"#
+            ))
+        };
+        assert_eq!(
+            check(&F(one("v0.2.0")), "0.1.0").await,
+            Some("v0.2.0".into()),
+            "предрелиз GitHub — наш обычный выпуск"
+        );
         assert_eq!(check(&F(one("v0.1.0")), "0.1.0").await, None);
         assert_eq!(check(&F(Ok("[]".into())), "0.1.0").await, None);
         assert_eq!(check(&F(Ok("<html>".into())), "0.1.0").await, None);
         assert_eq!(check(&F(Ok("{}".into())), "0.1.0").await, None);
-        assert_eq!(check(&F(Err(AppError::AppleUnavailable { status: None })), "0.1.0").await, None);
+        assert_eq!(
+            check(
+                &F(Err(AppError::AppleUnavailable { status: None })),
+                "0.1.0"
+            )
+            .await,
+            None
+        );
     }
 
     #[tokio::test]
@@ -85,7 +108,10 @@ mod tests {
             {"tag_name":"v0.3.2","draft":false,"prerelease":false},
             {"tag_name":"nightly","draft":false,"prerelease":true}
         ]"#;
-        assert_eq!(check(&F(Ok(body.into())), "0.3.0").await, Some("v0.3.2".into()));
+        assert_eq!(
+            check(&F(Ok(body.into())), "0.3.0").await,
+            Some("v0.3.2".into())
+        );
         assert_eq!(check(&F(Ok(body.into())), "0.3.2").await, None);
     }
 }

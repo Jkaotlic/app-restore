@@ -4,20 +4,24 @@ import { downloadOnlyNote } from "./versions";
 import {
   addLinkRow,
   applyOwnedRow,
+  BRAND_FILTERS,
   mergePurchases,
   applyOwned,
   canSelect,
   chipCounts,
   chipList,
   emptySearchText,
-  foundText,
+  formatPurchasedDate,
   groupPick,
   hasNewer,
   hiddenCount,
   iconFor,
+  idleRowsForAutoCheck,
   idsToCheck,
   initialOwned,
   isLight,
+  looksLikeLink,
+  matchesBrand,
   matchesQuery,
   matchesRow,
   pendingChecks,
@@ -29,6 +33,7 @@ import {
   ownedCell,
   phoneCell,
   subLine,
+  switchEnToRu,
   rowA11y,
   visibleGroups,
   visibleChecks,
@@ -104,44 +109,45 @@ const stopErr = { code: "not_logged_in", text: "Вы не вошли в Apple ID
 const softErr = { code: "apple_unavailable", text: "Серверы Apple сейчас не отвечают. Попробуйте через 10–15 минут.", retryable: true };
 
 describe("visibleGroups", () => {
-  it("catalog and link rows, then the phone group, then purchases and copies", () => {
+  it("purchases, phone, then catalog in clean user-first order", () => {
     const all = [...rows, row(60, "Онлайн", { source: "phone", owned: null })];
     const g = visibleGroups(all, "all", "");
     expect(g.map((x) => [x.key, x.title, x.rows.map((r) => r.track_id)])).toEqual([
-      ["catalog", "Каталог", [1, 2, 3]],
-      ["phone", "С этого iPhone", [60]],
       ["buy", "Мои покупки", [10, 11, 12]],
+      ["phone", "С этого iPhone", [60]],
+      ["catalog", "Удалённые из App Store", [1, 2, 3]],
     ]);
   });
   it("search applies to every group, the catalog too", () => {
     const g = visibleGroups(rows, "all", "  tele ");
     // от трёх букв — ещё и пустая группа «В App Store»
-    expect(g.map((x) => x.rows.map((r) => r.track_id))).toEqual([[], [], [11], []]);
+    expect(g.map((x) => x.rows.map((r) => r.track_id))).toEqual([[11], [], [], []]);
   });
   it("link rows join the catalog group", () => {
     const withLink = addLinkRow(rows, row(50, "Новое", { source: "link" }));
-    expect(visibleGroups(withLink, "all", "")[0].rows.map((r) => r.track_id)).toEqual([50, 1, 2, 3]);
+    expect(visibleGroups(withLink, "all", "")[2].rows.map((r) => r.track_id)).toEqual([50, 1, 2, 3]);
   });
-  it("a chip narrows every group", () => {
-    const list = [cat(1, "Сбер", { category: "bank" }), cat(2, "ВК", { category: "social" }), row(10, "Банк-покупка")];
-    expect(visibleGroups(list, "bank", "").map((x) => x.rows.map((r) => r.track_id))).toEqual([[1], [], []]);
-    expect(visibleGroups(list, "buy", "").map((x) => x.rows.map((r) => r.track_id))).toEqual([[], [], [10]]);
-  });
-});
-
-describe("foundText", () => {
-  it("counts what the chip and the search leave on screen", () => {
-    expect(foundText(rows, "all", "")).toBe("Показано 6");
-    expect(foundText(rows, "all", "tele")).toBe("Показано 1");
-    expect(foundText(rows, "all", "zzz")).toBe("Показано 0");
+  it("sections and filters narrow rows accurately", () => {
+    const list = [
+      cat(1, "Сбер", { category: "bank", owned: null }),
+      cat(2, "ВК", { category: "social", owned: true }),
+      row(10, "Банк-покупка", { removed_from_ru: true }),
+      row(11, "Telegram"),
+    ];
+    expect(visibleGroups(list, "available", "").map((x) => x.rows.map((r) => r.track_id))).toEqual([[10, 11], [], [2]]);
+    expect(visibleGroups(list, "available", "", { onlyRemoved: true }).map((x) => x.rows.map((r) => r.track_id))).toEqual([[10], [], [2]]);
+    expect(visibleGroups(list, "removed", "").map((x) => x.rows.map((r) => r.track_id))).toEqual([[10], [], [1, 2]]);
+    expect(visibleGroups(list, "available", "сбер").map((x) => x.rows.map((r) => r.track_id))).toEqual([[], [], [1], []]);
   });
 });
 
 describe("matchesRow", () => {
   it("finds the exact App Store or bundle ID", () => {
-    const row = cat(349863564, "Пример", { bundle_id: "ru.example.App" });
-    for (const q of ["349863564", "id349863564", "https://apps.apple.com/ru/app/test/id349863564?l=ru", "ru.example.app"]) expect(matchesRow(row, q)).toBe(true);
+    const row = cat(349863564, "Пример", { bundle_id: "ru.example.My_App" });
+    for (const q of ["349863564", "id349863564", "https://apps.apple.com/ru/app/test/id349863564?l=ru", "ru.example.my_app"]) expect(matchesRow(row, q)).toBe(true);
     expect(matchesRow(row, "349863565")).toBe(false);
+    expect(matchesRow(cat(0, "Ноль"), "000000")).toBe(false);
+    expect(matchesRow(cat(0, "Ноль"), "id000000")).toBe(false);
   });
   it("finds MAX and the historical Купер releases by either spelling", () => {
     const rows = catalog.map((app) => cat(app.track_id, app.name, { aliases: app.aliases }));
@@ -161,11 +167,18 @@ describe("matchesRow", () => {
     expect(matchesRow(sbol, "   ")).toBe(true);
   });
 
-  // то же правило, что `search_matches` в Rust (спека 2026-11-05-search-by-words)
-  it("matches each word separately, hyphen as space, and in transliteration", () => {
+  // то же правило, что `search_matches` в Rust (спека 2026-11-05-search-by-words + компакт + раскладка)
+  it("matches each word separately, hyphen as space, translit, compact words, and EN->RU layout", () => {
     expect(matchesQuery("СберБанк Онлайн", "сбер онлайн")).toBe(true);
     expect(matchesQuery("Тинькофф (Т-Банк)", "т банк")).toBe(true);
     expect(matchesQuery("Тинькофф (Т-Банк)", "т-банк")).toBe(true);
+    expect(matchesQuery("Т-Банк: кэшбэк", "тбанк")).toBe(true);
+    expect(matchesQuery("Т-Банк: кэшбэк", "tbank")).toBe(true);
+    expect(matchesQuery("Альфа-Банк Мобайл Плюс", "альфабанк")).toBe(true);
+    expect(matchesQuery("СберБанк Онлайн", "c,th")).toBe(true);
+    expect(matchesQuery("Альфа-Банк", "fkmaf")).toBe(true);
+    expect(matchesQuery("ВТБ Онлайн", "dn,")).toBe(true);
+    expect(switchEnToRu("c,th")).toBe("сбер");
     expect(matchesQuery("Альфа-Банк Мобайл Плюс", "т банк")).toBe(false);
     expect(matchesQuery("Тинькофф (Т-Банк)", "tinkoff")).toBe(true);
     expect(matchesQuery("Telegram Messenger", "телеграм")).toBe(true);
@@ -176,31 +189,47 @@ describe("matchesRow", () => {
     // буквы вне \p{L} (Other_Alphabetic) — буквы, как `is_alphanumeric` в Rust
     expect(matchesQuery("Госуслуги", "ⓐⓑⓒ")).toBe(false);
   });
+
+  it("matches by bundle_id parts, seller, brand synonyms, and detects links", () => {
+    const disguised = row(999, "Toastmas", { aliases: ["Т-Банк (Тинькофф)"], seller: "TBank Dev", disguised: true });
+    const byBundle = row(998, "Странное имя", { bundle_id: "ru.sberbank.sberonline" });
+    expect(matchesRow(disguised, "tbank dev")).toBe(true);
+    expect(matchesRow(disguised, "тбанк")).toBe(true);
+    expect(matchesRow(byBundle, "сбер")).toBe(true);
+    expect(matchesRow(byBundle, "c,th")).toBe(true);
+    expect(matchesBrand(disguised, "tbank")).toBe(true);
+    expect(matchesBrand(byBundle, "sber")).toBe(true);
+    expect(matchesBrand(disguised, "vtb")).toBe(false);
+    expect(BRAND_FILTERS.length).toBeGreaterThanOrEqual(6);
+    expect(looksLikeLink("https://apps.apple.com/ru/app/id492224193")).toBe(true);
+    expect(looksLikeLink("492224193")).toBe(true);
+    expect(looksLikeLink("Сбербанк")).toBe(false);
+  });
 });
 
 describe("chips", () => {
   const list = [
     cat(1, "СберБанк Онлайн", { category: "bank", aliases: ["СБОЛ"] }),
-    cat(2, "ВТБ Онлайн", { category: "bank", installed_version: "21.3", available_version: "22.1", install_state: "update_available" }),
-    cat(3, "ВКонтакте", { category: "social", installed_version: "8.90", available_version: "8.90", install_state: "installed" }),
-    cat(4, "РЖД Пассажирам", { category: "travel" }),
-    cat(5, "Маруся", { category: "other" }),
+    cat(2, "ВТБ Онлайн", { category: "bank", owned: true, installed_version: "21.3", available_version: "22.1", install_state: "update_available" }),
+    cat(3, "ВКонтакте", { category: "social", owned: true, installed_version: "8.90", available_version: "8.90", install_state: "installed" }),
     row(10, "Telegram", { installed_version: "12.1", available_version: null }),
     row(11, "Amperfy", { installed_version: "1.4", available_version: "1.5", install_state: "update_available" }),
     row(12, "copy", { source: "saved" }),
     row(60, "Онлайн", { source: "phone", installed_version: "14.2" }),
+    row(70, "Old History", { source: "history" }),
   ];
-  it("counts every chip; purchases without a category only count in the non-category chips", () => {
-    expect(chipCounts(list, "", true)).toEqual({ all: 9, bank: 2, social: 1, travel: 1, buy: 3, on: 5, new: 2 });
+  it("counts every simplified section accurately", () => {
+    const historyIds = new Set([10, 70]);
+    expect(chipCounts(list, "", { withPhone: true, historyIds })).toEqual({ available: 7, removed: 3, history: 2, phone: 5, all: 8 });
   });
-  it("counts respect the search", () => {
-    expect(chipCounts(list, "сбол", true)).toEqual({ all: 1, bank: 1, social: 0, travel: 0, buy: 0, on: 0, new: 0 });
-    expect(chipCounts(list, "онлайн", true)).toEqual({ all: 3, bank: 2, social: 0, travel: 0, buy: 0, on: 2, new: 1 });
+  it("counts respect the search query", () => {
+    expect(chipCounts(list, "сбол", true)).toEqual({ available: 1, removed: 1, history: 0, phone: 0, all: 1 });
+    expect(chipCounts(list, "онлайн", true)).toEqual({ available: 3, removed: 2, history: 0, phone: 2, all: 3 });
   });
-  it("without a phone nothing is «on iPhone»", () => {
-    expect(chipCounts(list, "", false)).toMatchObject({ on: 0, new: 0 });
-    expect(chipList(false).map((c) => c.key)).toEqual(["all", "bank", "social", "travel", "buy"]);
-    expect(chipList(true).map((c) => c.label)).toEqual(["Все", "Банки", "Соцсети и почта", "Транспорт и покупки", "Мои покупки", "На iPhone", "Есть новее"]);
+  it("without a phone «На iPhone» is omitted", () => {
+    expect(chipCounts(list, "", false)).toMatchObject({ phone: 0 });
+    expect(chipList(false).map((c) => c.key)).toEqual(["available", "removed", "history", "all"]);
+    expect(chipList(true).map((c) => c.key)).toEqual(["available", "removed", "history", "phone", "all"]);
   });
 });
 
@@ -237,10 +266,10 @@ describe("selection summary", () => {
 });
 
 describe("hidden selection", () => {
-  it("counts chosen rows the chip or the search hides", () => {
-    const chosen = [cat(1, "Сбер", { category: "bank" }), cat(2, "ВК", { category: "social" }), row(10, "Telegram")];
+  it("counts chosen rows the section or the search hides", () => {
+    const chosen = [cat(1, "Сбер", { category: "bank", owned: true }), row(10, "Telegram"), row(70, "History", { source: "history" })];
     expect(hiddenCount(chosen, "all", "", true)).toBe(0);
-    expect(hiddenCount(chosen, "bank", "", true)).toBe(2);
+    expect(hiddenCount(chosen, "removed", "", true)).toBe(2);
     expect(hiddenCount(chosen, "all", "сбер", true)).toBe(2);
   });
   it("bar label", () => {
@@ -271,7 +300,7 @@ describe("groupPick", () => {
 });
 
 describe("emptySearchText", () => {
-  it("points to the App Store link", () => {
+  it("points to the history check", () => {
     expect(emptySearchText(" Сбер ")).toBe("Ничего не нашлось по «Сбер». Попробуйте другое название или проверьте историю покупок.");
   });
 });
@@ -299,9 +328,9 @@ describe("addLinkRow", () => {
 });
 
 describe("owned states", () => {
-  it("initial states come from the rows; unknown catalog rows are being checked", () => {
+  it("initial states come from the rows; unknown catalog rows start idle instead of auto-checking", () => {
     const m = initialOwned(rows);
-    expect(m.get(1)).toEqual({ kind: "checking" });
+    expect(m.get(1)).toEqual({ kind: "idle" });
     expect(m.get(2)).toEqual({ kind: "no" });
     expect(m.get(3)).toEqual({ kind: "yes" });
     expect(m.get(11)).toEqual({ kind: "yes" });
@@ -319,33 +348,34 @@ describe("owned states", () => {
     expect(m.get(3)).toEqual({ kind: "error", error: softErr });
   });
   it("a stopping error ends the check for every row still waiting", () => {
-    let m = initialOwned([cat(1, "А"), cat(2, "Б"), cat(3, "В", { owned: true })]);
+    let m: OwnedMap = new Map([...initialOwned([cat(1, "А"), cat(2, "Б"), cat(3, "В", { owned: true })]), [1, { kind: "checking" }], [2, { kind: "checking" }]]);
     m = applyOwned(m, ev(1, null, stopErr));
     expect(m.get(1)).toEqual({ kind: "error", error: stopErr });
     expect(m.get(2)).toEqual({ kind: "error", error: stopErr });
     expect(m.get(3)).toEqual({ kind: "yes" });
   });
-  // те же коды, что stops_owned_check в Rust: новые классы ошибок ipatool 2.8 тоже останавливают проход
-  it("network, auth-rejected and account-action errors stop the check like a dead login", () => {
-    for (const code of ["connection_failed", "apple_auth_rejected", "account_action_required"]) {
+  // те же коды, что stops_owned_check в Rust: сбой входа/сети и исчерпанные повторы останавливают проход
+  it("network, auth, account-action and retry-exhaustion errors stop the check", () => {
+    for (const code of ["connection_failed", "apple_auth_rejected", "account_action_required", "apple_unavailable"]) {
       const err = { code, text: "текст", retryable: false };
-      let m = initialOwned([cat(1, "А"), cat(2, "Б")]);
+      let m: OwnedMap = new Map([...initialOwned([cat(1, "А"), cat(2, "Б")]), [1, { kind: "checking" }], [2, { kind: "checking" }]]);
       m = applyOwned(m, ev(1, null, err));
       expect(m.get(1), code).toEqual({ kind: "error", error: err });
       expect(m.get(2), code).toEqual({ kind: "error", error: err });
     }
   });
-  it("app_gone is a final answer: not owned, with its own state, others keep waiting", () => {
+  it("app_gone is a final answer: not owned, with its own state, others keep idle", () => {
     const gone = { code: "app_gone", text: "Apple больше не отдаёт это приложение для скачивания", retryable: false, ref_code: null };
     let m = initialOwned([cat(1, "А"), cat(2, "Б")]);
     m = applyOwned(m, ev(1, false, gone));
     expect(m.get(1)).toEqual({ kind: "gone" });
-    expect(m.get(2)).toEqual({ kind: "checking" });
+    expect(m.get(2)).toEqual({ kind: "idle" });
   });
-  it("a soft error leaves the others waiting", () => {
+  it("a non-stopping error leaves others untouched", () => {
+    const err = { code: "unknown", text: "текст", retryable: false };
     let m = initialOwned([cat(1, "А"), cat(2, "Б")]);
-    m = applyOwned(m, ev(1, null, softErr));
-    expect(m.get(2)).toEqual({ kind: "checking" });
+    m = applyOwned(m, ev(1, null, err));
+    expect(m.get(2)).toEqual({ kind: "idle" });
   });
   // обновившиеся с 0.3.5: вход сохранён, но мёртв на новом движке — им один баннер вместо россыпи ошибок
   it("needsRelogin: saved account with a dead login, not a network failure", () => {
@@ -362,25 +392,32 @@ describe("owned states", () => {
     // всё в порядке
     expect(needsRelogin("ma***@example.com", null, initialOwned([cat(1, "А")]))).toBe(false);
   });
-  it("after purchases arrive the waiting catalog rows go again together with the new phone rows", () => {
+  it("after purchases arrive checking rows go with pendingChecks", () => {
     const list = [cat(1, "А"), cat(2, "Б", { owned: true }), row(60, "О", { source: "phone", owned: null }), row(61, "Ч", { source: "phone", owned: null, other_account: true }), row(10, "Покупка")];
-    let m = initialOwned(list);
+    let m: OwnedMap = new Map([...initialOwned(list), [1, { kind: "checking" }], [60, { kind: "checking" }]]);
     expect(pendingChecks(list, m)).toEqual([1, 60]);
     m = applyOwned(m, ev(1, true, null));
     expect(pendingChecks(list, m)).toEqual([60]);
   });
-  it("recheck sends the row again together with the rows still waiting (a new call cancels the old one)", () => {
-    let m = initialOwned([cat(1, "А"), cat(2, "Б"), cat(3, "В")]);
-    m = applyOwned(m, ev(1, null, softErr));
-    expect(recheckIds(m, 1)).toEqual([1, 2, 3]);
+  it("recheck sends the row again together with any active checking rows", () => {
+    const err = { code: "unknown", text: "текст", retryable: false };
+    let m: OwnedMap = new Map([...initialOwned([cat(1, "А"), cat(2, "Б")]), [2, { kind: "checking" }]]);
+    m = applyOwned(m, ev(1, null, err));
+    expect(recheckIds(m, 1)).toEqual([1, 2]);
+  });
+  it("idleRowsForAutoCheck checks only small filtered sets up to the limit", () => {
+    const few = [cat(1, "Альфа"), cat(2, "Альт", { owned: true }), row(60, "Альбом", { source: "phone", owned: null })];
+    expect(idleRowsForAutoCheck(visibleGroups(few, "all", "аль"), initialOwned(few), 6)).toEqual([60, 1]);
+    const many = Array.from({ length: 7 }, (_, i) => cat(100 + i, `Банк ${i}`));
+    expect(idleRowsForAutoCheck(visibleGroups(many, "all", "банк"), initialOwned(many), 6)).toEqual([]);
   });
 });
 
 describe("visibleChecks", () => {
-  it("sends Rust only the shown rows still being checked, in screen order", () => {
+  it("sends Rust only the shown rows actively checking, in screen order", () => {
     const list = [cat(1, "Альфа"), cat(2, "Бета"), cat(3, "Альт", { owned: true }), row(60, "Альбом", { source: "phone", owned: null })];
-    const m = initialOwned(list);
-    expect(visibleChecks(visibleGroups(list, "all", "аль"), m)).toEqual([1, 60]);
+    const m: OwnedMap = new Map([...initialOwned(list), [1, { kind: "checking" }], [2, { kind: "checking" }], [60, { kind: "checking" }]]);
+    expect(visibleChecks(visibleGroups(list, "all", "аль"), m)).toEqual([60, 1]);
     expect(visibleChecks(visibleGroups(list, "all", "бета"), m)).toEqual([2]);
     expect(visibleChecks(visibleGroups(list, "all", "бета"), applyOwned(m, ev(2, true, null)))).toEqual([]);
   });
@@ -560,17 +597,17 @@ describe("«В App Store»", () => {
 
   it("группа есть только при запросе от трёх букв и показывает ответ на этот запрос", () => {
     const list = [cat(1, "Сбербанк"), store(20, "Пример Банк", "сбер"), store(21, "Старое", "почта")];
-    expect(visibleGroups(list, "all", "").map((g) => g.key)).toEqual(["catalog", "phone", "buy"]);
-    expect(visibleGroups(list, "all", "сб").map((g) => g.key)).toEqual(["catalog", "phone", "buy"]);
+    expect(visibleGroups(list, "all", "").map((g) => g.key)).toEqual(["buy", "phone", "catalog"]);
+    expect(visibleGroups(list, "all", "сб").map((g) => g.key)).toEqual(["buy", "phone", "catalog"]);
     const g = visibleGroups(list, "all", "Сбер ");
-    expect(g.map((x) => x.key)).toEqual(["catalog", "phone", "buy", "store"]);
+    expect(g.map((x) => x.key)).toEqual(["buy", "phone", "catalog", "store"]);
     expect(g[3]).toMatchObject({ title: "В App Store" });
     // имя не совпадает, но это ответ App Store на тот же запрос; ответ на прежний — скрыт
     expect(g[3].rows.map((r) => r.track_id)).toEqual([20]);
-    expect(g[2].rows).toEqual([]);
+    expect(g[0].rows).toEqual([]);
     expect(hiddenCount([list[2]], "all", "сбер", false)).toBe(1);
     expect(chipCounts(list, "сбер", false).all).toBe(2);
-    expect(visibleGroups(list, "buy", "сбер")[3].rows).toEqual([]);
+    expect(visibleGroups(list, "removed", "сбер")[3].rows).toEqual([]);
   });
 
   it("replaceStoreRows: новый ответ вместо прежнего, выбранные остаются, повторы со строками экрана — нет", () => {
@@ -657,7 +694,8 @@ describe("row cells", () => {
     expect(ownedCell(row(1, "A", { other_account: true, purchaser_masked: "ma***@example.com" }), undefined, false)).toEqual({ text: "Куплено на другом Apple ID (ma***@example.com)", tone: "warn" });
     expect(ownedCell(row(1, "A", { other_account: true }), undefined, false)).toEqual({ text: "Куплено на другом Apple ID", tone: "warn" });
     const c = cat(1, "Сбер");
-    expect(ownedCell(c, undefined, false)).toEqual({ text: "Проверяем…", tone: "checking" });
+    expect(ownedCell(c, undefined, false)).toEqual({ text: "Проверить", tone: "idle" });
+    expect(ownedCell(c, { kind: "idle" }, false)).toEqual({ text: "Проверить", tone: "idle" });
     expect(ownedCell(c, { kind: "checking" }, false)).toEqual({ text: "Проверяем…", tone: "checking" });
     expect(ownedCell(c, { kind: "gone" }, false)).toEqual({ text: "Apple больше не отдаёт", tone: "muted" });
     expect(ownedCell(c, no, false)).toEqual({ text: "Нет на вашем Apple ID", tone: "muted" });
@@ -700,8 +738,10 @@ describe("row cells", () => {
       note: downloadOnlyNote("15.0"),
     });
     expect(subLine(cat(1, "A"), undefined, false, o)).toEqual({ text: "удалено из российского App Store", tone: "muted" });
-    expect(subLine(row(1, "A", { removed_from_ru: true }), undefined, false, o).text).toBe("нет в российском App Store");
+    expect(subLine(row(1, "A", { removed_from_ru: true }), undefined, false, o).text).toBe("удалено из App Store");
     expect(subLine(row(1, "A"), undefined, false, o).text).toBe("в ваших покупках");
+    expect(subLine(cat(1, "Toastmas", { aliases: ["Т-Банк (Тинькофф)"], disguised: true, purchased_at: "2024-04-14" }), undefined, false, o).text).toBe("Т-Банк (Тинькофф) · удалено из российского App Store · скачано 14.04.2024");
+    expect(formatPurchasedDate("2024-04-14")).toBe("скачано 14.04.2024");
     expect(subLine(row(1, "A", { source: "phone", version: "5.1" }), undefined, false, o).text).toBe("с телефона 5.1");
     expect(subLine(row(1, "A", { source: "phone" }), undefined, false, o).text).toBe("с этого iPhone");
     expect(subLine(row(1, "A", { source: "store", available_version: "12.1" }), { kind: "yes" }, false, o).text).toBe("доступно 12.1");

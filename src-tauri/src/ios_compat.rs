@@ -10,7 +10,15 @@ fn parts(v: &str) -> Option<Vec<u64>> {
     if v.is_empty() {
         return None;
     }
-    v.split('.').map(|p| if !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()) { p.parse().ok() } else { None }).collect()
+    v.split('.')
+        .map(|p| {
+            if !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()) {
+                p.parse().ok()
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// Сравнение версий iOS; недостающие части — нули («17» = «17.0.0»). `None` — не разобрать.
@@ -31,7 +39,10 @@ pub fn runs_on(need: &str, have: &str) -> Option<bool> {
 /// (installation_proxy всё равно откажет, и ошибка будет понятна по `map_install_error`).
 pub fn check(need: Option<&str>, have: Option<&str>) -> Result<(), AppError> {
     match (need, have) {
-        (Some(n), Some(h)) if runs_on(n, h) == Some(false) => Err(AppError::IosTooOld { need: n.trim().to_string(), have: h.trim().to_string() }),
+        (Some(n), Some(h)) if runs_on(n, h) == Some(false) => Err(AppError::IosTooOld {
+            need: n.trim().to_string(),
+            have: h.trim().to_string(),
+        }),
         _ => Ok(()),
     }
 }
@@ -84,7 +95,12 @@ pub enum Found {
 /// Самая новая версия, вышедшая до `cutoff` (дата «ГГГГ-ММ-ДД»). `ids` — от старой к новой, как
 /// отдаёт `list-versions`. Делением пополам, не больше `budget` запросов `meta`. Ошибка `meta`
 /// (например, Apple просит подождать — 429) — сразу наверх: следующие запросы не делаются.
-pub async fn newest_before<F, Fut>(ids: &[String], cutoff: &str, budget: usize, mut meta: F) -> Result<Found, AppError>
+pub async fn newest_before<F, Fut>(
+    ids: &[String],
+    cutoff: &str,
+    budget: usize,
+    mut meta: F,
+) -> Result<Found, AppError>
 where
     F: FnMut(String) -> Fut,
     Fut: Future<Output = Result<VersionMeta, AppError>>,
@@ -146,13 +162,23 @@ mod tests {
 
     #[test]
     fn check_refuses_only_when_both_known() {
-        assert_eq!(check(Some("16.0"), Some("15.7")), Err(AppError::IosTooOld { need: "16.0".into(), have: "15.7".into() }));
+        assert_eq!(
+            check(Some("16.0"), Some("15.7")),
+            Err(AppError::IosTooOld {
+                need: "16.0".into(),
+                have: "15.7".into()
+            })
+        );
         assert_eq!(check(Some("15.0"), Some("15.7")), Ok(()));
         assert_eq!(check(None, Some("15.7")), Ok(()));
         assert_eq!(check(Some("16.0"), None), Ok(()));
         assert_eq!(check(Some("бред"), Some("15.7")), Ok(()));
         assert_eq!(
-            AppError::IosTooOld { need: "16.0".into(), have: "15.7".into() }.user_text(),
+            AppError::IosTooOld {
+                need: "16.0".into(),
+                have: "15.7".into()
+            }
+            .user_text(),
             "Нужна iOS 16.0, на iPhone 15.7"
         );
     }
@@ -169,7 +195,10 @@ mod tests {
     }
 
     fn meta(display: &str, date: &str) -> VersionMeta {
-        VersionMeta { display: display.into(), released: Some(format!("{date}T06:00:00Z")) }
+        VersionMeta {
+            display: display.into(),
+            released: Some(format!("{date}T06:00:00Z")),
+        }
     }
 
     /// Версии v0..v{n-1}, i-я вышла в (2015 + i)-01-01; считает запросы.
@@ -190,8 +219,13 @@ mod tests {
 
     #[tokio::test]
     async fn finds_newest_before_cutoff_in_few_requests() {
-        let s = Store { n: 12, asked: RefCell::default() };
-        let found = newest_before(&s.ids(), "2022-09-12", 10, |id| s.get(id)).await.unwrap();
+        let s = Store {
+            n: 12,
+            asked: RefCell::default(),
+        };
+        let found = newest_before(&s.ids(), "2022-09-12", 10, |id| s.get(id))
+            .await
+            .unwrap();
         // 2022-01-01 — v7, v8 уже 2023
         assert_eq!(found, Found::Version(7, meta("7.0", "2022-01-01")));
         assert!(s.asked.borrow().len() <= 4, "{:?}", s.asked.borrow());
@@ -199,24 +233,52 @@ mod tests {
 
     #[tokio::test]
     async fn long_history_stays_within_budget() {
-        let s = Store { n: 600, asked: RefCell::default() };
-        let found = newest_before(&s.ids(), "2100-01-01", 10, |id| s.get(id)).await.unwrap();
+        let s = Store {
+            n: 600,
+            asked: RefCell::default(),
+        };
+        let found = newest_before(&s.ids(), "2100-01-01", 10, |id| s.get(id))
+            .await
+            .unwrap();
         assert!(s.asked.borrow().len() <= 10);
         // запросов на 600 версий хватает: log2(600) < 10
         assert_eq!(found, Found::Version(84, meta("84.0", "2099-01-01")));
-        let s = Store { n: 600, asked: RefCell::default() };
-        let found = newest_before(&s.ids(), "2100-01-01", 3, |id| s.get(id)).await.unwrap();
+        let s = Store {
+            n: 600,
+            asked: RefCell::default(),
+        };
+        let found = newest_before(&s.ids(), "2100-01-01", 3, |id| s.get(id))
+            .await
+            .unwrap();
         assert_eq!(s.asked.borrow().len(), 3);
-        assert!(matches!(found, Found::Version(..)), "лучшее из найденного: {found:?}");
+        assert!(
+            matches!(found, Found::Version(..)),
+            "лучшее из найденного: {found:?}"
+        );
     }
 
     #[tokio::test]
     async fn everything_newer_or_older() {
-        let s = Store { n: 5, asked: RefCell::default() };
-        assert_eq!(newest_before(&s.ids(), "2010-01-01", 10, |id| s.get(id)).await, Ok(Found::None));
-        let s = Store { n: 5, asked: RefCell::default() };
-        assert_eq!(newest_before(&s.ids(), "2030-01-01", 10, |id| s.get(id)).await, Ok(Found::Version(4, meta("4.0", "2019-01-01"))));
-        assert_eq!(newest_before(&[], "2030-01-01", 10, |id| s.get(id)).await, Ok(Found::Unknown));
+        let s = Store {
+            n: 5,
+            asked: RefCell::default(),
+        };
+        assert_eq!(
+            newest_before(&s.ids(), "2010-01-01", 10, |id| s.get(id)).await,
+            Ok(Found::None)
+        );
+        let s = Store {
+            n: 5,
+            asked: RefCell::default(),
+        };
+        assert_eq!(
+            newest_before(&s.ids(), "2030-01-01", 10, |id| s.get(id)).await,
+            Ok(Found::Version(4, meta("4.0", "2019-01-01")))
+        );
+        assert_eq!(
+            newest_before(&[], "2030-01-01", 10, |id| s.get(id)).await,
+            Ok(Found::Unknown)
+        );
     }
 
     #[tokio::test]
@@ -238,7 +300,14 @@ mod tests {
         let ids: Vec<String> = (0..8).map(|i| format!("v{i}")).collect();
         let r = newest_before(&ids, "2030-01-01", 10, |id| async move {
             let i: usize = id[1..].parse().unwrap();
-            if i == 6 { Ok(VersionMeta { display: "6.0".into(), released: None }) } else { Ok(meta(&format!("{i}.0"), &format!("{}-01-01", 2015 + i))) }
+            if i == 6 {
+                Ok(VersionMeta {
+                    display: "6.0".into(),
+                    released: None,
+                })
+            } else {
+                Ok(meta(&format!("{i}.0"), &format!("{}-01-01", 2015 + i)))
+            }
         })
         .await;
         assert_eq!(r, Ok(Found::Version(4, meta("4.0", "2019-01-01"))));
@@ -247,7 +316,10 @@ mod tests {
     #[tokio::test]
     async fn budget_out_without_candidate_is_exhausted() {
         // все спрошенные — новее cutoff, а запросы кончились раньше начала списка
-        let s = Store { n: 600, asked: RefCell::default() };
+        let s = Store {
+            n: 600,
+            asked: RefCell::default(),
+        };
         let r = newest_before(&s.ids(), "2015-06-01", 3, |id| s.get(id)).await;
         assert_eq!(r, Ok(Found::Exhausted));
         assert_eq!(s.asked.borrow().len(), 3);
@@ -256,7 +328,13 @@ mod tests {
     #[tokio::test]
     async fn missing_release_date_is_unknown() {
         let ids = vec!["a".to_string(), "b".to_string()];
-        let r = newest_before(&ids, "2030-01-01", 10, |_| async { Ok(VersionMeta { display: "1".into(), released: None }) }).await;
+        let r = newest_before(&ids, "2030-01-01", 10, |_| async {
+            Ok(VersionMeta {
+                display: "1".into(),
+                released: None,
+            })
+        })
+        .await;
         assert_eq!(r, Ok(Found::Unknown));
     }
 }

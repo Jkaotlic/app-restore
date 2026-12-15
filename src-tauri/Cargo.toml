@@ -1,6 +1,6 @@
 [package]
 name = "app-restore"
-version = "0.3.8"
+version = "0.3.9"
 description = "Restores removed iPhone apps from your own Apple ID purchases"
 authors = ["Jkaotlic"]
 repository = "https://github.com/Jkaotlic/app-restore"
@@ -32,6 +32,8 @@ tokio = { version = "1", features = ["time", "macros", "rt", "sync", "fs", "io-u
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 plist = "1"
+# Папка аккаунта: SHA-256 полного нормализованного Apple ID после читаемого prefix.
+sha2 = "0.10"
 fs2 = "0.4"
 dirs = "6"
 idevice = { version = "=0.1.68", features = ["usbmuxd", "afc", "installation_proxy", "springboardservices"] }
@@ -47,6 +49,8 @@ tauri-plugin-notification = "=2.8.1"
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
+tauri = { version = "2", features = ["test"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

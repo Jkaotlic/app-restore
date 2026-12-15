@@ -1,4 +1,3 @@
-
 //! Разбор ссылки на приложение из App Store.
 
 const SCHEMES: [&str; 4] = ["https://", "http://", "itms-apps://", "itms-appss://"];
@@ -12,7 +11,10 @@ pub fn parse_app_link(s: &str) -> Option<i64> {
         return s.parse().ok().filter(|&id| id > 0);
     }
     let lower = s.to_ascii_lowercase();
-    let rest = SCHEMES.iter().find_map(|p| lower.strip_prefix(p)).unwrap_or(&lower);
+    let rest = SCHEMES
+        .iter()
+        .find_map(|p| lower.strip_prefix(p))
+        .unwrap_or(&lower);
     let rest = rest.split(['?', '#']).next()?;
     let mut parts = rest.split('/');
     if !HOSTS.contains(&parts.next()?) {
@@ -45,9 +47,19 @@ pub fn ids_in_text(text: &str) -> Vec<i64> {
     let lines: Vec<(Vec<i64>, Option<i64>)> = text
         .lines()
         .filter(|l| !l.trim().is_empty())
-        .map(|l| (l.split(|c: char| c.is_whitespace() || "\"'<>()[]{}«»,;=".contains(c)).filter_map(store_link_id).collect(), name_line_id(l)))
+        .map(|l| {
+            (
+                l.split(|c: char| c.is_whitespace() || "\"'<>()[]{}«»,;=".contains(c))
+                    .filter_map(store_link_id)
+                    .collect(),
+                name_line_id(l),
+            )
+        })
         .collect();
-    let listy = lines.iter().filter(|(links, name)| !links.is_empty() || name.is_some()).count();
+    let listy = lines
+        .iter()
+        .filter(|(links, name)| !links.is_empty() || name.is_some())
+        .count();
     let list_shaped = listy * 2 > lines.len();
     let mut out = vec![];
     let mut seen = std::collections::HashSet::new();
@@ -71,8 +83,14 @@ fn store_link_id(token: &str) -> Option<i64> {
     let token = token.trim_end_matches(['.', '!', '?', ':']);
     let lower = token.to_ascii_lowercase();
     let at = lower.find("apps.apple.com/")?;
-    let start = SCHEMES.iter().find(|p| lower[..at].ends_with(*p)).map_or(at, |p| at - p.len());
-    let glued = lower[..start].bytes().last().is_some_and(|b| b.is_ascii_alphanumeric() || b".-_@/%".contains(&b));
+    let start = SCHEMES
+        .iter()
+        .find(|p| lower[..at].ends_with(*p))
+        .map_or(at, |p| at - p.len());
+    let glued = lower[..start]
+        .bytes()
+        .last()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || b".-_@/%".contains(&b));
     if glued {
         return None;
     }
@@ -85,7 +103,10 @@ fn store_link_id(token: &str) -> Option<i64> {
 fn name_line_id(line: &str) -> Option<i64> {
     let (name, num) = line.trim().rsplit_once(':')?;
     let num = num.trim();
-    if name.trim().is_empty() || !(6..=10).contains(&num.len()) || !num.bytes().all(|b| b.is_ascii_digit()) {
+    if name.trim().is_empty()
+        || !(6..=10).contains(&num.len())
+        || !num.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     num.parse().ok().filter(|&id| id > 0)
@@ -103,7 +124,12 @@ mod tests {
                     Тинькофф : 1234567 \n\
                     (apps.apple.com/us/app/x/id987654321)\r\n\
                     URL=https://apps.apple.com/ru/app/vk/id111111111?mt=8";
-        assert_eq!(ids_in_text(text), vec![492224193, 1631810724, 564177498, 1234567, 987654321, 111111111]);
+        assert_eq!(
+            ids_in_text(text),
+            vec![
+                492224193, 1631810724, 564177498, 1234567, 987654321, 111111111
+            ]
+        );
     }
 
     #[test]
@@ -135,10 +161,19 @@ mod tests {
 
     #[test]
     fn name_lines_are_six_to_ten_digits() {
-        assert_eq!(ids_in_text("А: 123456\nБ: 1234567890"), vec![123456, 1234567890]);
-        assert!(ids_in_text("А: 12345678901\nБ: 98765432109").is_empty(), "11 цифр — телефон");
+        assert_eq!(
+            ids_in_text("А: 123456\nБ: 1234567890"),
+            vec![123456, 1234567890]
+        );
+        assert!(
+            ids_in_text("А: 12345678901\nБ: 98765432109").is_empty(),
+            "11 цифр — телефон"
+        );
         assert!(ids_in_text("Телефон: 89161234567").is_empty());
-        assert!(ids_in_text("ИНН: 770708389312").is_empty(), "12 цифр — ИНН человека");
+        assert!(
+            ids_in_text("ИНН: 770708389312").is_empty(),
+            "12 цифр — ИНН человека"
+        );
     }
 
     #[test]
@@ -146,20 +181,35 @@ mod tests {
         // одна строка «Имя: N» среди прозы — не список
         let prose = "Здравствуйте!\nВаш заказ оформлен.\nЗаказ: 123456\nСпасибо за покупку";
         assert!(ids_in_text(prose).is_empty());
-        let inn = "Реквизиты организации\nИНН: 7707083893\nКПП: 773601001\nАдрес: Москва\nБанк: Сбер";
-        assert!(ids_in_text(inn).is_empty(), "две строки из пяти — меньше половины");
+        let inn =
+            "Реквизиты организации\nИНН: 7707083893\nКПП: 773601001\nАдрес: Москва\nБанк: Сбер";
+        assert!(
+            ids_in_text(inn).is_empty(),
+            "две строки из пяти — меньше половины"
+        );
         let amount = "Счёт\nСумма: 1500000\nОплатить до пятницы";
         assert!(ids_in_text(amount).is_empty());
         // одна строка, и она вся — «Имя: N»
         assert_eq!(ids_in_text("Сбер: 492224193"), vec![492224193]);
         // ссылка в прозе берётся всегда
-        assert_eq!(ids_in_text("Заказ: 123456\nвот https://apps.apple.com/ru/app/x/id492224193\nи ещё текст\nи подпись\nс уважением"), vec![492224193]);
+        assert_eq!(
+            ids_in_text(
+                "Заказ: 123456\nвот https://apps.apple.com/ru/app/x/id492224193\nи ещё текст\nи подпись\nс уважением"
+            ),
+            vec![492224193]
+        );
     }
 
     #[test]
     fn link_glued_after_colon_or_word() {
-        assert_eq!(ids_in_text("Ссылка:https://apps.apple.com/ru/app/x/id492224193"), vec![492224193]);
-        assert_eq!(ids_in_text("тут:apps.apple.com/app/id1631810724"), vec![1631810724]);
+        assert_eq!(
+            ids_in_text("Ссылка:https://apps.apple.com/ru/app/x/id492224193"),
+            vec![492224193]
+        );
+        assert_eq!(
+            ids_in_text("тут:apps.apple.com/app/id1631810724"),
+            vec![1631810724]
+        );
         assert!(ids_in_text("evilapps.apple.com/app/id492224193").is_empty());
         assert!(ids_in_text("x.apps.apple.com/app/id492224193").is_empty());
         assert!(ids_in_text("https://evil.example/apps.apple.com/app/id492224193").is_empty());
@@ -167,7 +217,9 @@ mod tests {
 
     #[test]
     fn text_ids_are_capped() {
-        let text: String = (0..250).map(|i| format!("A{i}: {}\n", 1_000_000 + i)).collect();
+        let text: String = (0..250)
+            .map(|i| format!("A{i}: {}\n", 1_000_000 + i))
+            .collect();
         let ids = ids_in_text(&text);
         assert_eq!(ids.len(), MAX_TEXT_IDS);
         assert_eq!(ids[0], 1_000_000);

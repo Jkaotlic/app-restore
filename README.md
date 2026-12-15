@@ -45,7 +45,7 @@
 
 ## Сборка из исходников
 
-Понадобятся Rust 1.90+, Node 20+, Go 1.21+ (нужная версия скачается сама) и Xcode Command Line Tools (на macOS).
+Понадобятся Rust 1.90+, Node 22.12+, Go 1.21+ (нужная версия скачается сама) и Xcode Command Line Tools (на macOS).
 
 ```bash
 npm ci
@@ -58,7 +58,7 @@ npm run tauri build        # .dmg в src-tauri/target/release/bundle
 ```bash
 (cd src-tauri && cargo test)
 npm test
-python3 -m unittest scripts/test_catalog_check.py
+python3 -m unittest discover -s scripts -p 'test_*.py'
 ```
 
 ## Как устроено

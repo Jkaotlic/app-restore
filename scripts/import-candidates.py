@@ -427,9 +427,7 @@ def main(argv=None, http_get=None, text_get=None, sleep=time.sleep, out=sys.stdo
     def save(force=False):
         fresh[0] += 1
         if a.cache and (force or fresh[0] % 25 == 0):
-            with open(a.cache + ".tmp", "w", encoding="utf-8") as f:
-                json.dump(cache, f, ensure_ascii=False)
-            os.replace(a.cache + ".tmp", a.cache)
+            cc.atomic_write(a.cache, json.dumps(cache, ensure_ascii=False))
 
     started = [False]
 
@@ -457,8 +455,7 @@ def main(argv=None, http_get=None, text_get=None, sleep=time.sleep, out=sys.stdo
         save(force=True)
     out.write(res.report + "\n")
     if a.write and res.added:
-        with open(a.catalog, "w", encoding="utf-8") as f:
-            f.write(cc.dumps(catalog + res.added))
+        cc.atomic_write(a.catalog, cc.dumps(catalog + res.added))
     return 0
 
 

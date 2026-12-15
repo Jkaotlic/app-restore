@@ -9,9 +9,12 @@
   var PATH = "/api/purchase/search";
   var MAX_PAGES = 500;
   var DELAY_MS = 400;
+  var RETRY_STATUSES = { 429: true, 502: true, 503: true, 504: true };
+  var MAX_RETRIES = 2;
   /** Rust не читает пачку больше 500 записей и имя длиннее 1 КБ: режем здесь. */
   var MAX_SEND = 500;
   var MAX_NAME = 200;
+  var MAX_ADAM_ID = 32;
   var BANNER_ID = "__app-restore-banner";
 
   function isSearchUrl(url) {
@@ -48,10 +51,58 @@
     return { items: items, next: next };
   }
 
-  /** Тело следующего запроса: те же dsids, что у страницы. */
-  function nextBody(pageBody, batchId) {
-    var dsids = pageBody && Array.isArray(pageBody.dsids) ? pageBody.dsids : [];
-    return { batchId: batchId, dsids: dsids };
+  /** Тело следующего запроса: сохраняет поля страницы и берёт `dsids` из ответа при необходимости. */
+  function nextBody(pageBody, batchId, first) {
+    var out = {};
+    if (pageBody && typeof pageBody === "object" && !Array.isArray(pageBody)) {
+      for (var k in pageBody) {
+        if (Object.prototype.hasOwnProperty.call(pageBody, k)) out[k] = pageBody[k];
+      }
+    }
+    var dsids = pageBody && Array.isArray(pageBody.dsids) && pageBody.dsids.length
+      ? pageBody.dsids
+      : first && first.query && Array.isArray(first.query.dsids)
+        ? first.query.dsids
+        : pageBody && Array.isArray(pageBody.dsids)
+          ? pageBody.dsids
+          : [];
+    out.batchId = batchId;
+    out.dsids = dsids;
+    return out;
+  }
+
+  function decodeBody(body) {
+    if (typeof body === "string") return Promise.resolve(body);
+    if (!body) return Promise.resolve("");
+    if (typeof ArrayBuffer !== "undefined" && (body instanceof ArrayBuffer || ArrayBuffer.isView(body))) {
+      try {
+        return Promise.resolve(new TextDecoder().decode(body));
+      } catch (e) {
+        return Promise.resolve("");
+      }
+    }
+    if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) return Promise.resolve(body.toString());
+    if (typeof body.text === "function") return body.text().catch(function () { return ""; });
+    return Promise.resolve("");
+  }
+
+  function refreshHeaders(headers, respHeaders) {
+    if (!respHeaders || typeof respHeaders.forEach !== "function") return;
+    respHeaders.forEach(function (val, key) {
+      var k = String(key).toLowerCase();
+      if (k === "scnt" || k === "x-csrf-token" || k === "x-xsrf-token" || /^x-(?:csrf|apple-.*(?:token|session|nonce))/.test(k)) {
+        try { headers.set(key, val); } catch (e) {}
+      }
+    });
+  }
+
+  function clipText(val, max) {
+    var s = String(val).slice(0, max);
+    if (s.length) {
+      var last = s.charCodeAt(s.length - 1);
+      if (last >= 0xd800 && last <= 0xdbff) s = s.slice(0, -1);
+    }
+    return s;
   }
 
   /** Первая пачка — ответ страницы; дальше по `nextBatchId`, не больше MAX_PAGES страниц. */
@@ -66,7 +117,7 @@
       await sleep(DELAY_MS);
       var json;
       try {
-        json = await fetchPage(nextBody(pageBody, next));
+        json = await fetchPage(nextBody(pageBody, next, first));
       } catch (e) {
         return void (await send([], true, "http"));
       }
@@ -91,7 +142,7 @@
     for (var i = 0; i < items.length; i += MAX_SEND) {
       out.push(
         items.slice(i, i + MAX_SEND).map(function (it) {
-          return { adamId: it.adamId, name: String(it.name).slice(0, MAX_NAME), type: it.type, date: it.date };
+          return { adamId: String(it.adamId).slice(0, MAX_ADAM_ID), name: clipText(it.name, MAX_NAME), type: it.type, date: it.date };
         }),
       );
     }
@@ -102,7 +153,7 @@
   function reporter(send, show) {
     var seen = {};
     var found = 0;
-    return async function (items, done, error) {
+    return async function (items, done, error, detail) {
       for (var i = 0; i < items.length; i++) {
         if (!seen[items[i].adamId]) {
           seen[items[i].adamId] = true;
@@ -111,7 +162,10 @@
       }
       var packs = packed(items);
       show(bannerText(found, error ? "error" : done ? "done" : "wait"));
-      for (var j = 0; j < packs.length; j++) await send(packs[j], done && j === packs.length - 1, j === packs.length - 1 ? error : null);
+      for (var j = 0; j < packs.length; j++) {
+        var last = j === packs.length - 1;
+        await send(packs[j], done && last, last ? error : null, last ? detail || null : null);
+      }
     };
   }
 
@@ -147,6 +201,7 @@
     if (w.__appRestoreHistoryHooked) return;
     w.__appRestoreHistoryHooked = true;
     var started = false;
+    var manualMode = false;
     var origFetch = w.fetch.bind(w);
     var text = bannerText(0, "wait");
     var show = function (t) {
@@ -164,8 +219,8 @@
     setInterval(function () {
       show(text);
     }, 2000);
-    var send = reporter(function (items, done, error) {
-      return w.__TAURI_INTERNALS__.invoke("plugin:history|items", { items: items, done: done, error: error });
+    var send = reporter(function (items, done, error, detail) {
+      return w.__TAURI_INTERNALS__.invoke("plugin:history|items", { items: items, done: done, error: error, detail: detail || null });
     }, show);
     var sleep = function (ms) {
       return new Promise(function (r) {
@@ -173,8 +228,16 @@
       });
     };
 
-    /** Первый ответ страницы (без batchId): дальше догружаем сами теми же заголовками. */
-    function begin(url, method, headers, bodyText, json) {
+    /** Первый ответ страницы (без batchId): дальше догружаем сами; при сбое — пассивный сбор при прокрутке. */
+    function begin(url, method, headers, bodyText, json, respHeaders) {
+      refreshHeaders(headers, respHeaders);
+      if (manualMode) {
+        var manualPage = extractApps(json);
+        if (manualPage) {
+          void send(manualPage.items, !manualPage.next, null, null).catch(function () {});
+        }
+        return;
+      }
       if (started) return;
       if (!json || !Array.isArray(json.purchases)) {
         show("Ожидаем историю покупок. Завершите вход в Apple или обновите страницу.");
@@ -186,16 +249,65 @@
       } catch (e) {
         pageBody = {};
       }
-      if (pageBody.batchId) return;
+      if (pageBody.batchId) {
+        var scrollPage = extractApps(json);
+        if (scrollPage) void send(scrollPage.items, !scrollPage.next, null, null).catch(function () {});
+        return;
+      }
       started = true;
-      var fetchPage = function (body) {
-        return origFetch(url, { method: method || "POST", headers: headers, body: JSON.stringify(body), credentials: "include" }).then(function (r) {
-          if (!r.ok) throw new Error("HTTP " + r.status);
-          return r.json();
-        });
+      var reqHeaders = new Headers(headers);
+      if (!reqHeaders.has("content-type")) reqHeaders.set("content-type", "application/json");
+      var reqMethod = String(method || "POST").toUpperCase();
+      if (reqMethod === "GET" || reqMethod === "HEAD") reqMethod = "POST";
+      var lastDetail = "network";
+      var hasPage1 = false;
+      var fetchPage = async function (body) {
+        for (var attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+          var r;
+          try {
+            r = await origFetch(url, { method: reqMethod, headers: reqHeaders, body: JSON.stringify(body), credentials: "include" });
+          } catch (e) {
+            lastDetail = "network";
+            if (attempt < MAX_RETRIES) {
+              await sleep(DELAY_MS * (attempt + 1));
+              continue;
+            }
+            throw e;
+          }
+          refreshHeaders(reqHeaders, r.headers);
+          if (!r.ok) {
+            lastDetail = "http_" + r.status;
+            if (RETRY_STATUSES[r.status] && attempt < MAX_RETRIES) {
+              await sleep(DELAY_MS * (attempt + 1));
+              continue;
+            }
+            throw new Error("HTTP " + r.status);
+          }
+          try {
+            return await r.json();
+          } catch (e) {
+            lastDetail = "bad_json";
+            throw e;
+          }
+        }
       };
-      crawl(json, pageBody, fetchPage, send, sleep).catch(function () {
-        return send([], true, "http").catch(function () {});
+      var crawlSend = function (items, done, error) {
+        if (!error) {
+          hasPage1 = true;
+          return send(items, done, null, null);
+        }
+        if (error === "http" && hasPage1) {
+          manualMode = true;
+          return send([], false, null, lastDetail);
+        }
+        return send(items, done, error, error === "http" ? lastDetail : null);
+      };
+      crawl(json, pageBody, fetchPage, crawlSend, sleep).catch(function () {
+        if (hasPage1) {
+          manualMode = true;
+          return send([], false, null, lastDetail).catch(function () {});
+        }
+        return send([], true, "http", lastDetail).catch(function () {});
       }).finally(function () { started = false; });
     }
 
@@ -207,10 +319,10 @@
           var isReq = typeof Request !== "undefined" && input instanceof Request;
           var headers = new Headers((init && init.headers) || (isReq ? input.headers : undefined));
           var method = (init && init.method) || (isReq ? input.method : "POST");
-          var bodyP = init && typeof init.body === "string" ? Promise.resolve(init.body) : isReq ? input.clone().text() : Promise.resolve("");
+          var bodyP = init && init.body !== undefined ? decodeBody(init.body) : isReq ? input.clone().text() : Promise.resolve("");
           observe = function (p) {
-            Promise.all([bodyP, p.then(function (r) { return r.ok ? r.clone().json() : null; })])
-              .then(function (v) { begin(url, method, headers, v[0], v[1]); })
+            Promise.all([bodyP, p.then(function (r) { return r.ok ? r.clone().json().then(function (j) { return { j: j, h: r.headers }; }) : null; })])
+              .then(function (v) { if (v[1]) begin(url, method, headers, v[0], v[1].j, v[1].h); })
               .catch(function () {});
           };
         }
@@ -245,11 +357,20 @@
       var meta = this.__arh;
       if (meta) {
         var xhr = this;
+        var bodyP = decodeBody(body);
         xhr.addEventListener("load", function () {
           try {
             if (xhr.status < 200 || xhr.status >= 300) return;
             var json = xhr.responseType === "json" ? xhr.response : JSON.parse(xhr.responseText);
-            begin(meta.url, meta.method, meta.headers, typeof body === "string" ? body : "", json);
+            var respHeaders = new Headers();
+            if (typeof xhr.getAllResponseHeaders === "function") {
+              var raw = xhr.getAllResponseHeaders() || "";
+              raw.split(/\r?\n/).forEach(function (line) {
+                var idx = line.indexOf(":");
+                if (idx > 0) try { respHeaders.append(line.slice(0, idx).trim(), line.slice(idx + 1).trim()); } catch (e) {}
+              });
+            }
+            bodyP.then(function (txt) { begin(meta.url, meta.method, meta.headers, txt, json, respHeaders); }).catch(function () {});
           } catch (e) {
             // не JSON — не наш ответ
           }

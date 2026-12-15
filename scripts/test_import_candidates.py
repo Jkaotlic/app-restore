@@ -6,6 +6,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 from urllib.parse import urlparse, parse_qs
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -244,6 +245,15 @@ class MainTest(unittest.TestCase):
         self.assertEqual([e["track_id"] for e in data], [9, 100])
         self.assertEqual(text, ic.cc.dumps(data))
         self.assertIn("blob/abc/Files/AppsList.txt#L1", data[1]["source"])
+
+    def test_injected_fsync_failure_preserves_original_bytes(self):
+        with open(self.cat, "rb") as f:
+            original = f.read()
+        with patch.object(ic.cc.os, "fsync", side_effect=OSError("injected fsync failure")):
+            with self.assertRaisesRegex(OSError, "injected fsync failure"):
+                self.main("--write")
+        with open(self.cat, "rb") as f:
+            self.assertEqual(f.read(), original)
 
     def test_cache_reused(self):
         cache = os.path.join(self.d, "cache.json")

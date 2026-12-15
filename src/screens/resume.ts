@@ -1,6 +1,6 @@
 // «В прошлый раз не закончили: N приложений — Продолжить / Забыть»: незавершённые задания
 // прошлого запуска нынешнего Apple ID. Сами задания не начинаются — только по «Продолжить».
-import { asUiError, call, go, safe, state } from "../app";
+import { asUiError, call, go_if_current, navigationToken, safe, state } from "../app";
 import { h } from "../dom";
 import { jobInbox } from "../jobs";
 import { errorText } from "../labels";
@@ -9,6 +9,7 @@ import type { PendingJobDto, ResumeDto } from "../types";
 
 /** Баннер; пустой, пока не узнали, есть ли что продолжать, и когда продолжать нечего. */
 export function resumeBanner(): HTMLElement {
+  const mounted = navigationToken();
   const box = h("div", { attrs: { "aria-live": "polite" } });
   let busy = false;
 
@@ -25,13 +26,16 @@ export function resumeBanner(): HTMLElement {
       on: {
         click: safe(async () => {
           if (busy) return;
+          const accountGeneration = state.account_generation;
           busy = true;
           show(jobs, null, true);
           try {
             const res = await call<ResumeDto>("resume_pending", { sameAppleId: state.sameAppleId ?? true });
-            for (const p of res.jobs) jobInbox.register(state.jobs, resumedJob(p));
-            if (res.run) state.run = res.run;
-            go("done");
+            if (accountGeneration === state.account_generation) {
+              for (const p of res.jobs) jobInbox.register(state.jobs, resumedJob(p));
+              if (res.run) state.run = res.run;
+            }
+            go_if_current(mounted, "done");
           } catch (e) {
             show(jobs, errorText(asUiError(e)));
           } finally {

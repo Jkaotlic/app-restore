@@ -1,23 +1,12 @@
 // Шаг «Apple ID»: все, кто входил в программу или чьи копии лежат в «Мои приложения».
-import { asUiError, call, go, refreshSidebar, register, safe, state } from "../app";
+import { asUiError, call, go, go_if_current, navigationToken, register, safe, setAccount, state } from "../app";
 import { accountCopiesText, accountStatus, afterUseAccount, pickStatusText, skipSaveNote } from "../copies";
 import { errorText } from "../labels";
 import { h } from "../dom";
 import type { AccountEntry, ForgetDto, UseAccountDto } from "../types";
 
-/** Аккаунт сменился: галочки, ответы про телефон и итог прошлого запуска не годятся. */
-export function resetForAccount(dropped: number[]): void {
-  for (const id of dropped) state.jobs.delete(id);
-  state.choice = null;
-  state.versions = new Map();
-  state.accountMatch = null;
-  state.sameAppleId = null;
-  state.run = null;
-}
-
-const sameId = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
-
 register("accounts", () => {
+  const mounted = navigationToken();
   const list = h("div", { class: "scroll" });
   const msg = h("p", { class: "error", attrs: { role: "alert", "aria-live": "polite" } });
   msg.hidden = true;
@@ -28,14 +17,14 @@ register("accounts", () => {
   let busy: string | null = null;
   /** Проверка входа у Apple идёт дольше 3 с. */
   let slow = false;
-  /** Ушли с экрана: по итогу смены никуда не переходим. */
-  let gone = false;
+  /** Частичный сбой «Забыть»: перезагрузка списка не стирает объяснение. */
+  let forgetError: string | null = null;
 
   async function load(): Promise<void> {
     try {
       accounts = await call<AccountEntry[]>("list_accounts");
-      msg.hidden = true;
-      msg.replaceChildren();
+      msg.textContent = forgetError ?? "";
+      msg.hidden = forgetError === null;
     } catch (e) {
       accounts = [];
       msg.replaceChildren(
@@ -57,6 +46,7 @@ register("accounts", () => {
     if (busy) return;
     busy = a.email;
     slow = false;
+    forgetError = null;
     msg.hidden = true;
     skipBox.hidden = true;
     render();
@@ -81,10 +71,7 @@ register("accounts", () => {
       // нынешний вход не сохранился — ничего не меняли; или запись входа ещё ждёт окна macOS —
       // тогда программа пока без входа (Rust сообщит событием `account`, когда допишется)
       if (!res.error || res.error.code !== "busy") {
-        const was = state.account?.email ?? null;
-        if (was && (!res.account || !sameId(was, res.account.email))) resetForAccount(res.dropped);
-        state.account = res.account;
-        refreshSidebar();
+        setAccount(res.account, res.dropped);
       }
       msg.textContent = res.error ? errorText(res.error) : "";
       msg.hidden = false;
@@ -102,24 +89,18 @@ register("accounts", () => {
       render();
       return;
     }
-    const navigate = !gone;
-    // вход ipatool мог остаться прежним (откат): программа в том аккаунте, который вернул Rust
-    const now = res.account?.email ?? null;
-    if (state.account && (!now || !sameId(state.account.email, now))) resetForAccount(res.dropped);
-    else for (const id of res.dropped) state.jobs.delete(id);
+    setAccount(res.account, res.dropped);
     state.addingAccount = false;
-    state.account = res.account;
-    refreshSidebar();
     if (next === "login") state.loginPrefill = res.prefill ?? a.email;
     // ушли с экрана, пока проверяли вход: состояние обновили, но не уводим
-    if (!navigate) return;
     // Apple просит войти заново (или снимка нет): вход с подставленным адресом, пароль не храним
-    go(next);
+    go_if_current(mounted, next);
   }
 
   async function forget(a: AccountEntry): Promise<void> {
     if (busy) return;
     busy = a.email;
+    forgetError = null;
     msg.hidden = true;
     render();
     let res: ForgetDto;
@@ -128,23 +109,17 @@ register("accounts", () => {
     } catch (e) {
       busy = null;
       // до выхода: ничего не меняли (идёт скачивание, выйти не вышло)
-      msg.textContent = errorText(asUiError(e));
+      forgetError = errorText(asUiError(e));
+      msg.textContent = forgetError;
       msg.hidden = false;
       render();
       return;
     }
     busy = null;
-    if (state.history?.email?.toLowerCase() === a.email.toLowerCase()) state.history = null;
-    if (res.signed_out) {
-      resetForAccount(res.dropped);
-      state.account = null;
-      refreshSidebar();
-    }
+    if (state.history?.email?.trim().toLowerCase() === a.email.trim().toLowerCase()) state.history = null;
+    if (res.signed_out) setAccount(null, res.dropped);
     // вышли, а снимок убрать не вышло: адрес остаётся в списке — сказать почему
-    if (res.error) {
-      msg.textContent = errorText(res.error);
-      msg.hidden = false;
-    }
+    forgetError = res.error ? errorText(res.error) : null;
     await load();
   }
 
@@ -212,8 +187,5 @@ register("accounts", () => {
     el,
     // вход определился после окна Связки ключей: отметка «текущий» в списке — заново
     onAccount: () => void load(),
-    leave: () => {
-      gone = true;
-    },
   };
 });

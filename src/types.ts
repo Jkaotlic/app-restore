@@ -21,14 +21,17 @@ export type RowSource = "removed" | "purchase" | "link" | "saved" | "phone" | "s
 /** Событие `history_progress`: сколько разных приложений iPhone уже нашлось. */
 export interface HistoryProgress {
   found: number;
+  account?: string | null;
 }
 
-/** Событие `history`: окно закрыто; `rows` — новые строки «Из истории покупок». */
+/** Событие `history`: окно закрыто; `rows` — новые строки «Из истории покупок» только для
+ * неизменных `account`/`epoch`. `account` — нормализованный Apple ID при открытии окна. */
 export interface HistoryOutcome {
-  email: string | null;
   rows: RowDto[];
   found: number;
   error: string | null;
+  account: string | null;
+  epoch: number;
 }
 
 /** Фильтр каталога; у покупок категории нет. */
@@ -65,6 +68,12 @@ export interface RowDto {
   purchaser_masked: string | null;
   /** Минимальная iOS того, что поставим (последняя версия, App Store); null — неизвестно. */
   min_ios: string | null;
+  /** Разработчик/продавец (из каталога или App Store). */
+  seller?: string | null;
+  /** Дата покупки вида YYYY-MM-DD (из истории покупок). */
+  purchased_at?: string | null;
+  /** Замаскированный выпуск под другим названием. */
+  disguised?: boolean;
   /** Только у `store`, ставит интерфейс: запрос, на который App Store вернул строку. */
   store_term?: string;
 }
@@ -203,6 +212,8 @@ export interface LoginDto extends Account {
 }
 
 export type AccountMatchDto = { kind: "same" } | { kind: "different"; phone_masked: string } | { kind: "unknown" };
+/** Итог `phone_account`: нормализованный Apple ID программы, для которого выполнена проверка. */
+export type PhoneAccountDto = AccountMatchDto & { checked_for: string };
 
 /** Копия на экране «Все копии». Покупатель только маской; `path` — ключ для `install_copy`. */
 export interface CopyDto {

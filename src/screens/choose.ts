@@ -1,4 +1,4 @@
-import { asUiError, call, go, refreshSidebar, register, safe, setSidebarExtra, state, targetIsIphone, targetPhone, type Job } from "../app";
+import { asUiError, call, go, go_if_current, navigationToken, refreshSidebar, register, safe, setSidebarExtra, state, targetIsIphone, targetPhone, type Job } from "../app";
 import { homeIconPicker, type HomeIcon } from "./homeicons";
 import { h } from "../dom";
 import { resumeBanner } from "./resume";
@@ -10,25 +10,26 @@ import {
   applyOwned,
   applyOwnedRow,
   barState,
-  NO_PHONE_HINT,
+  BRAND_FILTERS,
   canSelect,
   dropStoreRows,
+  formatPurchasedDate,
   replaceStoreRows,
   storeTerm,
   searchId,
   chipCounts,
   chipList,
   emptySearchText,
-  matchesRow,
+  matchesQuery,
   groupPick,
   iconFor,
-  idsToCheck,
+  idleRowsForAutoCheck,
   initialOwned,
   isLight,
+  looksLikeLink,
   mergePurchases,
   needsRelogin,
-  pendingChecks,
-  recheckIds,
+  NO_PHONE_HINT,
   purchasesForSource,
   replacePhoneRows,
   sourceChoices,
@@ -47,17 +48,15 @@ import {
   visibleGroups,
   visibleChecks,
   isNewRow,
-  retryCatalogErrors,
-  showSweepButton,
-  sweepText,
   type Chip,
+  type FilterOpts,
   type GroupKey,
   type CellTone,
   type OwnedMap,
 } from "../rows";
-import type { DropDto, FoundVersionDto, HistoryOutcome, HistoryProgress, InstalledDto, OwnedEvent, PurchasesProgress, RowDto, RowsDto, RunDto, SourceRowsDto, SweepDto, UiError, VersionDto, VersionsDto } from "../types";
+import type { DropDto, FoundVersionDto, HistoryOutcome, HistoryProgress, InstalledDto, OwnedEvent, PurchasesProgress, RowDto, RowsDto, RunDto, SourceRowsDto, UiError, VersionDto, VersionsDto } from "../types";
 import { canPickVersion, findOffered, foundMessage, recheckFrom, splitStart, startVersions, tooOldNote, versionLabel, waitText } from "../versions";
-import { HISTORY_HINT, HISTORY_STEPS, historyProgressText, historyResultText, keptHistory, mergeHistoryRows, takeHistory } from "../history";
+import { HISTORY_HINT, HISTORY_STEPS, historyProgressText, historyResultText, keptHistory, mergeHistoryRows, takeHistoryForAccount } from "../history";
 
 /** Значок: буква на цвете; `img` — иконка App Store поверх буквы (не загрузилась — снова буква). */
 export function appIcon(r: RowDto, img?: HTMLImageElement | null): HTMLElement {
@@ -92,8 +91,14 @@ function sidePhoneIcon(): SVGSVGElement {
   return svg;
 }
 
-/** Заголовки разделов в боковой панели. */
-const SECTION_TITLE: Record<Chip, string> = { all: "Разделы", bank: "Разделы", social: "Разделы", travel: "Разделы", buy: "Apple ID", on: "iPhone", new: "iPhone" };
+/** Заголовок разделов в боковой панели. */
+const SECTION_TITLE: Record<Chip, string> = {
+  available: "Приложения",
+  removed: "Приложения",
+  history: "Приложения",
+  phone: "Приложения",
+  all: "Приложения",
+};
 
 function searchIcon(): SVGSVGElement {
   const ns = "http://www.w3.org/2000/svg";
@@ -109,6 +114,8 @@ function searchIcon(): SVGSVGElement {
 }
 
 register("choose", () => {
+  const mounted = navigationToken();
+  const accountGeneration = state.account_generation;
   let rows: RowDto[] = [];
   let owned: OwnedMap = new Map();
   // «Назад» на шаг iPhone и обратно не сбрасывает галочки. Сама программа ничего не отмечает:
@@ -119,20 +126,24 @@ register("choose", () => {
   let reviewing = false;
   let searchRevision = 0;
   let query = "";
-  let historyOnly = false;
+  let selectedBrand: string | null = null;
+  let onlyRemoved = false;
+  let onlyUpdates = false;
+  let historySort: "date" | "name" = "date";
   let historyRows: RowDto[] = [];
   let historyIds = new Set<number>();
+  let pendingHistoryOutcome: HistoryOutcome | null = null;
   let purchaseIds: Set<number> | null = null;
   const pageSize = 60;
   const limits = new Map<GroupKey, number>();
   function indexHistory(entries: RowDto[]) {
     historyRows = mergeHistoryRows(historyRows, entries);
-    historyIds = new Set(historyRows.map(row => row.track_id));
+    historyIds = new Set(historyRows.map((row) => row.track_id));
   }
   function withSaved(base: RowDto[]) {
     return mergeHistoryRows(base, historyRows);
   }
-  let chip: Chip = "all";
+  let chip: Chip = "available";
   let loaded = false;
   /** Покупки ещё грузятся; `progress` — последняя страница. */
   let purchasesLoading = true;
@@ -155,13 +166,13 @@ register("choose", () => {
   /** Запрос, на который App Store уже ответил: пустая группа — «ничего не нашлось», а не сбой. */
   let storeAnswered: string | null = null;
   let storeTimer: ReturnType<typeof setTimeout> | undefined;
+  const storeCache = new Map<string, RowDto[]>();
+  /** Строки, кликнутые в статусе `idle`/`retry`: при `owned = true` отмечаются автоматически. */
+  const autoSelect = new Set<number>();
+  let autoCheckTimer: ReturnType<typeof setTimeout> | undefined;
   /** Видимые строки, что ждут проверки прав (`owned_visible`): дебаунс 300 мс, без повторов. */
   let visibleTimer: ReturnType<typeof setTimeout> | undefined;
   let visibleSent = "";
-  /** «Проверить весь каталог»: последний прогресс; номер события — ответ команды старше события не берём. */
-  let sweep: SweepDto | null = null;
-  let sweepSeq = 0;
-  let sweepError: string | null = null;
   /** Идёт добавление по ссылкам (поле или перетаскивание): следующие ждут в `state.pendingLinks`. */
   let linkBusy = false;
   /** «Отменить» пачку номеров; `left` — ушли с «Выбора»: пачка тоже останавливается. */
@@ -182,13 +193,18 @@ register("choose", () => {
   /** «Найти подходящую версию» под несовместимыми строками: видна и без выбора. */
   const findLinks = new Map<number, HTMLButtonElement>();
   /** `waitUntil` — пауза после 429 (мс, `Date.now()`): кнопки к Apple скрыты, идёт обратный отсчёт. */
-  type Panel = { loading: boolean; versions: VersionDto[]; more: boolean; error: string | null; found: string | null; waitUntil: number | null; listed: boolean };
+  type Panel = { loading: boolean; versions: VersionDto[]; more: boolean; error: string | null; found: string | null; waitUntil: number | null; listed: boolean; choice_revision: number };
   const waitTimers = new Map<number, ReturnType<typeof setInterval>>();
   const panels = new Map<number, Panel>();
   const panelEls = new Map<number, HTMLElement>();
   /** iOS телефона-цели, если ставим на iPhone: «Нужна iOS X, на iPhone Y». */
   const phoneIos = () => (toIphone() ? (targetPhone()?.ios_version ?? null) : null);
   const groupLinks: { key: GroupKey; rows: RowDto[]; btn: HTMLButtonElement }[] = [];
+  /** `owned` заменяет объекты строк: групповое действие берёт текущие объекты по id, не снимок рендера. */
+  function currentGroupRows(snapshot: RowDto[]): RowDto[] {
+    const byId = new Map(rows.map((r) => [r.track_id, r]));
+    return snapshot.map((r) => byId.get(r.track_id)).filter((r): r is RowDto => r !== undefined);
+  }
   /** Строки «Загружаем покупки: страница N из M» на экране: прогресс меняет только их текст. */
   const progressEls: HTMLElement[] = [];
   const progressEl = () => {
@@ -248,27 +264,70 @@ register("choose", () => {
   }
   renderPhoneCard();
 
+  function filterOpts(): FilterOpts {
+    return {
+      withPhone,
+      historyIds,
+      onlyRemoved: chip === "removed" ? false : onlyRemoved,
+      onlyMissingPurchases: chip === "history" ? onlyMissing.checked : false,
+      purchaseIds,
+      onlyUpdates: chip === "phone" ? onlyUpdates : false,
+      brand: chip === "phone" ? null : selectedBrand,
+      historySort,
+      owned,
+    };
+  }
+
+  function currentCheckingIds(): number[] {
+    return [...owned].filter(([, s]) => s.kind === "checking").map(([k]) => k);
+  }
+
+  function checkSingle(id: number, selectOnYes = true) {
+    if (left || accountGeneration !== state.account_generation) return;
+    if (selectOnYes) autoSelect.add(id);
+    owned = new Map(owned).set(id, { kind: "checking" });
+    renderTile(id);
+    syncSelection();
+    const ids = currentCheckingIds();
+    void call("check_owned", { trackIds: ids, recheck: false }).catch(() => undefined);
+  }
+
   const search = h("input", {
     class: "input",
     attrs: {
       type: "search",
-      placeholder: "Название, App Store ID, Bundle ID или ссылка",
+      placeholder: "Название, банк, Bundle ID или ссылка App Store",
       "aria-label": "Поиск приложений",
-      title: "Ищет везде, включая App Store, и по прежним названиям",
+      title: "Ищет по названиям, прежним именам, разработчику, Bundle ID и даже в ошибочной раскладке",
       autocomplete: "off",
       spellcheck: "false",
     },
     on: {
       input: () => {
         searchRevision++;
+        setIconStatus("");
         query = search.value;
+        searchLinkBtn.hidden = !looksLikeLink(query);
         limits.clear();
         scheduleStore();
         renderChips();
         renderList();
       },
+      keydown: (e: KeyboardEvent) => {
+        if (e.key === "Enter" && looksLikeLink(search.value)) {
+          e.preventDefault();
+          void addFromSearch();
+        }
+      },
     },
   });
+  const searchLinkBtn = h("button", {
+    class: "btn ghost small search-add-btn",
+    text: "Добавить по ссылке",
+    attrs: { type: "button" },
+    on: { click: safe(addFromSearch) },
+  });
+  searchLinkBtn.hidden = true;
 
   const countEl = h("div", { class: "count", attrs: { "aria-live": "polite" } });
   const sizeEl = h("small", { class: "selsize" });
@@ -290,20 +349,14 @@ register("choose", () => {
   linkMsg.hidden = true;
   const linkForm = h(
     "form",
-    { class: "fm-row", attrs: { novalidate: true, "aria-label": "Добавить по ссылке App Store" }, on: { submit: safe(addLink) } },
-    h("div", { class: "fm-text" }, h("b", { text: "Есть ссылка App Store?" }), h("span", { class: "note", text: LINK_NOTE })),
+    { class: "find-link-form", attrs: { novalidate: true, "aria-label": "Добавить по ссылке App Store" }, on: { submit: safe(addLink) } },
+    h("span", { class: "note", text: LINK_NOTE }),
     h("div", { class: "addlink" }, linkInput, linkBtn),
     linkMsg,
   );
 
-  // «Проверить весь каталог»: кнопка и «проверено N из M» в заголовке каталога, один элемент на экран
-  const sweepBtn = h("button", { class: "link", text: "Проверить весь каталог", attrs: { type: "button" }, on: { click: safe(checkCatalog) } });
-  const sweepStatus = h("span", { class: "note", attrs: { role: "status" } });
-  const sweepBox = h("div", { class: "sweepbox" }, sweepBtn, sweepStatus);
-
   const dropMsg = h("p", { class: "note drop-msg", attrs: { role: "status", "aria-live": "polite" } });
   dropMsg.hidden = true;
-  // «Ещё способы» в блоке «Не нашли приложение?»: варианты, а не шаги — без номеров
   const tips = h(
     "ul",
     { class: "tips", attrs: { id: "find-tips" } },
@@ -317,19 +370,6 @@ register("choose", () => {
       ),
     ),
   );
-  tips.hidden = true;
-  const tipsBtn = h("button", {
-    class: "link tips-toggle",
-    text: "Ещё способы найти",
-    attrs: { type: "button", "aria-expanded": "false", "aria-controls": "find-tips" },
-    on: {
-      click: () => {
-        tips.hidden = !tips.hidden;
-        tipsBtn.setAttribute("aria-expanded", String(!tips.hidden));
-        if (!tips.hidden) tipsBtn.scrollIntoView({ block: "start", behavior: "smooth" });
-      },
-    },
-  });
 
   async function helpGo(a: HelpAction) {
     if (a.kind === "accounts") return go("accounts");
@@ -362,26 +402,64 @@ register("choose", () => {
   historySteps.hidden = true;
   const historyMsg = h("p", { class: "note hx-msg", attrs: { role: "status", "aria-live": "polite" } });
   historyMsg.hidden = true;
-  const historyRow = h(
+  const findHead = h("h3", { text: "Где ещё искать?", attrs: { tabindex: "-1", id: "missing-title" } });
+  const savedShortcut = h("button", { class: "btn ghost small", text: "Открыть сохранённую", attrs: { type: "button" }, on: { click: showHistoryGroup } });
+  const iconsBtn = h("button", { class: "btn ghost small", text: "Значки с iPhone", attrs: { type: "button" }, on: { click: safe(() => iconsDialog.open()) } });
+  const switchId = h("button", {
+    class: "link",
+    text: "Войти в другой Apple ID",
+    attrs: { type: "button", title: "Список Apple ID: сохранённый вход подставится без пароля" },
+    on: {
+      // список Apple ID: сохранённый вход подставится без пароля; при смене аккаунта галочки сбросятся
+      click: () => go("accounts"),
+    },
+  });
+  const historyCard = h(
     "div",
-    { class: "fm-row" },
-    h("div", { class: "fm-text" }, h("b", { text: "История покупок Apple" }), h("span", { class: "note", text: HISTORY_NOTE })),
-    h("div", { class: "fm-act" }, historyBtn),
+    { class: "find-card" },
+    h("div", { class: "fc-head" }, h("div", { class: "fm-text" }, h("b", { text: "1. История покупок Apple ID" }), h("span", { class: "note", text: HISTORY_NOTE })), h("div", { class: "fc-acts" }, savedShortcut, historyBtn)),
     historySteps,
     historyMsg,
   );
-  const findHead = h("h3", { text: "Где искать", attrs: { tabindex: "-1", id: "missing-title" } });
-  const savedShortcut = h("button", { class: "btn ghost small", text: "Открыть сохранённую историю", on: { click: showHistoryGroup } });
-  const findMore = h("section", { class: "findmore scroll", attrs: { id: "missing-app", "aria-labelledby": "missing-title" } },
-    h("div", { class: "workflow-line" }, findHead, h("button", { class: "link", text: "К поиску", on: { click: () => closeFind() } })),
-    savedShortcut, historyRow,
-    h("details", { class: "find-alternative" }, h("summary", { text: "Проверить скрытые покупки на iPhone" }),
-      h("p", { text: HELP_STEPS[0].text }), h("button", { class: "btn ghost small", text: "Обновить покупки", on: { click: safe(() => helpGo({ kind: "refresh", label: "Обновить покупки" })) } })),
-    linkForm, h("div", { class: "fm-row fm-tips" }, tipsBtn, tips));
+  const findMore = h(
+    "section",
+    { class: "findmore scroll", attrs: { id: "missing-app", "aria-labelledby": "missing-title" } },
+    h("div", { class: "workflow-line" }, findHead, h("button", { class: "link", text: "К поиску", attrs: { type: "button" }, on: { click: () => closeFind() } })),
+    h(
+      "div",
+      { class: "find-cards" },
+      historyCard,
+      h(
+        "div",
+        { class: "find-card" },
+        h("div", { class: "fc-head" }, h("div", { class: "fm-text" }, h("b", { text: "2. Значки с экрана «Домой»" }), h("span", { class: "note", text: "Если приложение осталось на iPhone (даже выгруженным с облачком), найдём его по значку." })), h("div", { class: "fc-acts" }, iconsBtn)),
+      ),
+      h(
+        "div",
+        { class: "find-card" },
+        h("b", { text: "3. Ссылка, скрытые покупки или другой Apple ID" }),
+        linkForm,
+        h(
+          "div",
+          { class: "find-alt-links" },
+          h("span", { class: "note", text: HELP_STEPS[0].text }),
+          h("button", { class: "btn ghost small", text: "Обновить покупки", attrs: { type: "button" }, on: { click: safe(() => helpGo({ kind: "refresh", label: "Обновить покупки" })) } }),
+          switchId,
+        ),
+        h(
+          "details",
+          { class: "find-alternative" },
+          h("summary", { text: "Ещё подсказки (семейный доступ, старый iPhone)" }),
+          tips,
+        ),
+      ),
+    ),
+  );
   findMore.hidden = true;
   function openFind() {
+    setIconStatus("");
     findMore.hidden = false;
-    main.hidden = chips.hidden = searchTools.hidden = true;
+    main.hidden = chips.hidden = searchTools.hidden = iconStatus.hidden = true;
     heading.textContent = "Поиск пропавшего приложения";
     footer.hidden = true;
     findHead.focus();
@@ -389,15 +467,20 @@ register("choose", () => {
   }
   function closeFind() {
     findMore.hidden = true;
-    main.hidden = chips.hidden = searchTools.hidden = reviewing;
+    main.hidden = searchTools.hidden = reviewing;
+    searchBox.hidden = reviewing;
+    iconStatus.hidden = reviewing;
     footer.hidden = false;
-    heading.textContent = "Приложения";
-    chips.hidden = historyOnly || reviewing;
+    heading.textContent = reviewing ? "К восстановлению" : "Приложения";
+    chips.hidden = reviewing;
+    review.hidden = !reviewing;
     if (!reviewing) findLink.focus();
   }
   const findLink = h("button", {
-    class: "btn missing-action", text: "Не нашли приложение?",
-    attrs: { type: "button", "aria-controls": "missing-app" }, on: { click: openFind },
+    class: "btn missing-action",
+    text: "Где ещё искать?",
+    attrs: { type: "button", "aria-controls": "missing-app" },
+    on: { click: openFind },
   });
 
   function setHistoryPhase(phase: HistoryPhase, focus = false) {
@@ -406,9 +489,9 @@ register("choose", () => {
     historyBtn.hidden = phase !== "idle";
     historyCancel.hidden = phase !== "explain";
     historyOpenBtn.textContent = phase === "open" ? "Показать окно Apple" : "Открыть страницу Apple";
-    // пока окно открыто, «Найдено N…» — рядом с кнопкой окна, иначе — строкой под историей
+    // пока окно открыто, «Найдено N…» — рядом с кнопкой окна, иначе — строкой в карточке истории
     if (phase === "open") historyActions.append(historyMsg);
-    else historyRow.append(historyMsg);
+    else historyCard.append(historyMsg);
     if (phase === "explain") {
       historyMsg.hidden = true;
       historySteps.scrollIntoView({ block: "nearest" });
@@ -434,12 +517,16 @@ register("choose", () => {
     historyMsg.hidden = false;
   }
 
-  /** К группе «Из истории покупок»: прокрутка и фокус на первую строку. */
+  /** Переход к разделу «История Apple ID»: сброс поиска и фильтров, фокус в поиск. */
   function showHistoryGroup() {
+    searchRevision++;
     closeFind();
     search.value = query = "";
+    searchLinkBtn.hidden = true;
+    selectedBrand = null;
+    onlyRemoved = false;
     onlyMissing.checked = false;
-    selectCollection(true);
+    selectChip("history");
     search.focus();
   }
 
@@ -458,39 +545,44 @@ register("choose", () => {
   }
 
   function onHistoryProgress(p: HistoryProgress) {
+    if (p.account !== undefined && (p.account?.trim().toLowerCase() ?? null) !== (state.account?.email.trim().toLowerCase() ?? null)) return;
     if (historyPhase !== "open") setHistoryPhase("open");
     historyStatus(historyProgressText(p.found), { busy: true });
   }
 
-  function onHistory(o: HistoryOutcome) {
+  function applyHistoryOutcome(o: HistoryOutcome) {
+    const nextHistory = mergeHistoryRows(historyRows, o.rows);
+    const t = takeHistoryForAccount(rows, owned, { ...o, rows: nextHistory }, state.account?.email ?? null);
+    if (!t) return;
+    historyRows = nextHistory;
+    historyIds = new Set(historyRows.map((row) => row.track_id));
     setHistoryPhase("idle");
     historyBtn.textContent = "Найти ещё раз";
-    indexHistory(o.rows);
-    const t = takeHistory(rows, owned, historyRows);
     rows = t.rows;
     owned = t.owned;
     const text = o.error ?? historyResultText(o.found, t.added.length);
     historyStatus(text, { error: o.error !== null, show: o.found > 0 });
     historyNote = { text, error: o.error !== null, show: o.found > 0 };
-    if (loaded) {
-      renderChips();
-      renderList();
-      // окно Apple закрылось само: итог должен быть виден сразу, сверху списка
-      list.scrollTo({ top: 0 });
-    }
-    // новый вызов отменяет прежний: отправляем всё, что ещё ждёт проверки (только если есть новое)
-    if (t.check) void call("check_owned", { trackIds: t.check }).catch(() => undefined);
+    renderChips();
+    renderList();
+    // окно Apple закрылось само: итог должен быть виден сразу, сверху списка
+    list.scrollTo({ top: 0 });
   }
 
-  const switchId = h("button", {
-    class: "link",
-    text: "Войти в другой Apple ID",
-    attrs: { type: "button", title: "Список Apple ID: сохранённый вход подставится без пароля" },
-    on: {
-      // список Apple ID: сохранённый вход подставится без пароля; при смене аккаунта галочки сбросятся
-      click: () => go("accounts"),
-    },
-  });
+  function onHistory(o: HistoryOutcome) {
+    if (!loaded) {
+      const nextHistory = mergeHistoryRows(historyRows, o.rows);
+      const t = takeHistoryForAccount(rows, owned, { ...o, rows: nextHistory }, state.account?.email ?? null);
+      if (!t) return;
+      historyRows = nextHistory;
+      historyIds = new Set(historyRows.map((row) => row.track_id));
+      pendingHistoryOutcome = o;
+      setHistoryPhase("idle");
+      historyBtn.textContent = "Найти ещё раз";
+      return;
+    }
+    applyHistoryOutcome(o);
+  }
 
   const selectable = (r: RowDto) => canSelect(r, owned.get(r.track_id), toIphone());
 
@@ -542,10 +634,13 @@ register("choose", () => {
         // tabindex явно: WebKit без него пропускает кнопки по Tab (macOS «Навигация с клавиатуры» выключена по умолчанию)
         attrs: { type: "button", tabindex: "0", title: [r.name, own.text, sub.text, sub.note].filter(Boolean).join(" · ") },
         on: {
-          // `aria-disabled`, не `disabled`: строка в порядке Tab и называет причину; нажатие ничего не делает
+          // Клик на `idle`/`retry` проверяет только эту строку на Apple ID; при успехе отмечает её.
           click: safe(async () => {
             setCurrent(r.track_id);
-            if (own.tone === "retry") return recheck(r.track_id);
+            if (own.tone === "idle" || own.tone === "retry") {
+              checkSingle(r.track_id, true);
+              return;
+            }
             if (!selectable(r)) return;
             setSelected(r.track_id, !selected.has(r.track_id));
             syncSelection();
@@ -562,7 +657,7 @@ register("choose", () => {
           { class: "tt" },
           h("span", { class: "nm" }, isNewRow(r, state.newIds) ? h("span", { class: "badge-new", text: "Новое" }) : null, r.name),
           h("span", { class: `sub ${sub.tone}`, text: sub.text }),
-          !historyOnly && r.source !== "history" && historyIds.has(r.track_id) ? h("span", { class: "history-origin", text: "Есть в истории Apple ID" }) : null,
+          chip !== "history" && r.source !== "history" && historyIds.has(r.track_id) ? h("span", { class: "history-origin", text: "Есть в истории Apple ID" }) : null,
           sub.note ? h("span", { class: "rnote", text: sub.note }) : null,
         ),
       ),
@@ -666,6 +761,7 @@ register("choose", () => {
 
   /** Строки группы по источнику `udid`. Берётся только ответ на последний запрос и только для этого источника. */
   async function loadSource(udid: string) {
+    if (left || accountGeneration !== state.account_generation) return;
     const req = ++sourceReq;
     chosenSource = udid;
     sourceBusy = true;
@@ -673,16 +769,14 @@ register("choose", () => {
     renderList();
     try {
       const res = await call<SourceRowsDto>("set_source_phone", { udid });
-      if (req !== sourceReq) return;
+      if (left || req !== sourceReq || accountGeneration !== state.account_generation) return;
       if (res.source_udid !== udid) throw new Error("source mismatch");
       const incoming = res.rows;
       sourceUdid = udid;
       rows = withSaved(replacePhoneRows(rows, incoming));
       for (const r of incoming) if (!owned.has(r.track_id)) owned.set(r.track_id, initialOwned([r]).get(r.track_id)!);
-      // новый вызов отменяет прежний: отправляем всё, что ещё ждёт проверки
-      if (idsToCheck(incoming).length) void call("check_owned", { trackIds: pendingChecks(rows, owned) }).catch(() => undefined);
     } catch (e) {
-      if (req !== sourceReq) return;
+      if (left || req !== sourceReq || accountGeneration !== state.account_generation) return;
       sourceError = errorText(asUiError(e));
     }
     sourceBusy = false;
@@ -690,35 +784,45 @@ register("choose", () => {
     renderList();
   }
 
-  /** Пауза 400 мс после ввода; новый ввод отменяет прежний запрос (его ответ не берём). */
+  /** Пауза 220 мс после ввода; повторный запрос из этой сессии берём из кэша мгновенно. */
   function scheduleStore() {
     clearTimeout(storeTimer);
-    const term = historyOnly ? null : storeTerm(query);
+    const term = chip === "history" ? null : storeTerm(query);
     storeReq++;
     if (term === null) {
       storeStatus = "idle";
       rows = dropStoreRows(rows, selected);
       return;
     }
+    const cacheKey = term.trim().toLowerCase();
+    const cached = storeCache.get(cacheKey);
+    if (cached) {
+      rows = replaceStoreRows(rows, cached, selected, term);
+      storeAnswered = term;
+      for (const r of rows) if (!owned.has(r.track_id)) owned.set(r.track_id, initialOwned([r]).get(r.track_id)!);
+      storeStatus = "idle";
+      return;
+    }
     storeStatus = "loading";
-    storeTimer = setTimeout(() => void searchStore(term), 400);
+    storeTimer = setTimeout(() => void searchStore(term), 220);
   }
 
   async function searchStore(term: string) {
+    if (left || accountGeneration !== state.account_generation) return;
     const req = ++storeReq;
     try {
       const found = await call<RowDto[]>("search_store", { term: searchId(term) ?? term });
-      if (req !== storeReq) return;
+      if (left || req !== storeReq || accountGeneration !== state.account_generation) return;
+      const cacheKey = term.trim().toLowerCase();
+      if (storeCache.size >= 50) storeCache.delete(storeCache.keys().next().value!);
+      storeCache.set(cacheKey, found);
       const bundles = new Map(found.filter((a) => a.bundle_id).map((a) => [a.track_id, a.bundle_id]));
       rows = replaceStoreRows(rows.map((r) => !r.bundle_id && bundles.has(r.track_id) ? { ...r, bundle_id: bundles.get(r.track_id)! } : r), found, selected, term);
       storeAnswered = term;
       for (const r of rows) if (!owned.has(r.track_id)) owned.set(r.track_id, initialOwned([r]).get(r.track_id)!);
       storeStatus = "idle";
-      // новый вызов отменяет прежний: отправляем всё, что ещё ждёт проверки; `recheck` — Rust
-      // допишет устаревшие ответы кэша (и найденных в App Store), даже если ждущих нет
-      if (found.length) void call("check_owned", { trackIds: pendingChecks(rows, owned), recheck: true }).catch(() => undefined);
     } catch {
-      if (req !== storeReq) return;
+      if (left || req !== storeReq || accountGeneration !== state.account_generation) return;
       storeStatus = "error";
     }
     if (!loaded) return;
@@ -752,9 +856,16 @@ register("choose", () => {
       link.hidden = !r || !findOffered(r, owned.get(id), phoneIos(), state.versions.get(id));
     }
     for (const g of groupLinks) {
-      const pick = groupPick(g.rows, selectable, selected);
+      const pick = groupPick(currentGroupRows(g.rows), selectable, selected);
       g.btn.hidden = pick.ids.length === 0;
-      g.btn.textContent = pick.allOn ? "Снять в группе" : "Выбрать все в группе";
+      const truncated = g.rows.length > (limits.get(g.key) ?? pageSize);
+      g.btn.textContent = pick.allOn
+        ? truncated
+          ? `Снять в группе (${pick.ids.length})`
+          : "Снять в группе"
+        : truncated
+          ? `Выбрать все (${pick.ids.length})`
+          : "Выбрать все в группе";
     }
     renderBar();
     renderInspector();
@@ -796,12 +907,16 @@ register("choose", () => {
     const big = appIcon(r, iconImg(r.track_id, "big"));
     big.classList.add("big");
     const fact = (k: string, v: string) => [h("dt", { text: k }), h("dd", { text: v })];
+    const purchased = formatPurchasedDate(r.purchased_at);
     const parts: HTMLElement[] = [
       h("div", { class: "insp-head" }, big, h("div", { class: "insp-t" }, h("h3", { text: r.name }), h("p", { class: `sub ${sub.tone}`, text: sub.text }))),
       h(
         "dl",
         { class: "insp-facts" },
-        ...(historyIds.has(r.track_id) ? fact("Источник", "История этого Apple ID") : []),
+        ...(r.aliases.length ? fact("Также известно как", r.aliases.join(", ")) : []),
+        ...(r.seller ? fact("Разработчик", r.seller) : []),
+        ...(purchased ? fact("История", purchased) : []),
+        ...(historyIds.has(r.track_id) && !purchased ? fact("Источник", "История этого Apple ID") : []),
         ...fact("Apple ID", own.text || "—"),
         ...(r.available_version ? fact("Версия", r.available_version) : []),
         ...(withPhone ? fact(deviceCol(), ph.newer ? `${ph.have} → ${ph.newer}` : ph.have) : []),
@@ -812,6 +927,9 @@ register("choose", () => {
       ),
     ];
     if (sub.note) parts.push(h("p", { class: "note", text: sub.note }));
+    if (own.tone === "idle" || own.tone === "retry") {
+      parts.push(h("button", { class: "btn ghost small", text: "Проверить на Apple ID", attrs: { type: "button" }, on: { click: () => checkSingle(r.track_id, false) } }));
+    }
     const ver = versionOffered(r) ? h("button", { class: "btn ghost small", text: "Другая версия…", attrs: { type: "button" }, on: { click: safe(() => openVersions(r)) } }) : null;
     if (ver) parts.push(ver);
     inspector.replaceChildren(...parts);
@@ -819,48 +937,51 @@ register("choose", () => {
     keepFocus(ver);
   }
 
-  /** Иконки для строк на экране без иконки, которых сейчас не спрашивают: по 1000 номеров за вызов.
-   * Сбой — молча, буквы; следующая отрисовка спросит снова. */
+  /** Иконки для видимых строк без иконки: не больше 60 за раз, без фонового обхода всего каталога. */
   async function fetchIcons() {
-    const all = [...tiles.keys()].filter((id) => id > 0 && !icons.has(id) && !iconsAsked.has(id));
-    // все сразу: следующая отрисовка, пока идут пачки, не пошлёт их второй раз
-    for (const id of all) iconsAsked.add(id);
-    for (let i = 0; i < all.length; i += 1000) {
-      const ids = all.slice(i, i + 1000);
-      let got: Record<string, string> = {};
-      try {
-        got = await call<Record<string, string>>("app_icons", { trackIds: ids });
-      } catch {
-        // молча: остаются буквы
-      }
-      for (const id of ids) {
-        iconsAsked.delete(id);
-        const url = got[String(id)];
-        if (url) icons.set(id, url);
-      }
-      if (left) {
-        for (const id of all) iconsAsked.delete(id);
-        return;
-      }
-      for (const id of ids) {
-        const img = iconImg(id, "row");
-        const ico = img ? tiles.get(id)?.querySelector(".ico") : null;
-        if (img && ico && !ico.contains(img)) ico.append(img);
-      }
-      if (curId !== null && ids.includes(curId)) renderInspector();
+    const ids = [...tiles.keys()].filter((id) => id > 0 && !icons.has(id) && !iconsAsked.has(id)).slice(0, 60);
+    if (!ids.length) return;
+    for (const id of ids) iconsAsked.add(id);
+    let got: Record<string, string> = {};
+    try {
+      got = await call<Record<string, string>>("app_icons", { trackIds: ids });
+    } catch {
+      // молча: остаются буквы
     }
+    for (const id of ids) {
+      iconsAsked.delete(id);
+      const url = got[String(id)];
+      if (url) icons.set(id, url);
+    }
+    if (left) return;
+    for (const id of ids) {
+      const img = iconImg(id, "row");
+      const ico = img ? tiles.get(id)?.querySelector(".ico") : null;
+      if (img && ico && !ico.contains(img)) ico.append(img);
+    }
+    if (curId !== null && ids.includes(curId)) renderInspector();
+  }
+
+  function selectChip(next: Chip) {
+    searchRevision++;
+    setIconStatus("");
+    chip = next;
+    limits.clear();
+    list.scrollTop = 0;
+    scheduleStore();
+    renderChips();
+    renderList();
   }
 
   function renderChips() {
-    const counts = chipCounts(rows, query, withPhone);
+    const counts = chipCounts(rows, query, filterOpts());
     const keys = chipList(withPhone);
-    if (!keys.some((c) => c.key === chip)) chip = "all";
+    if (!keys.some((c) => c.key === chip)) chip = "available";
     const focused = (document.activeElement as HTMLElement | null)?.dataset?.chip;
     const parts: HTMLElement[] = [];
     let group = h("div");
     let title = "";
     for (const c of keys) {
-      // разделы одной темы — группа с названием: «Разделы», «Apple ID», «iPhone»
       if (SECTION_TITLE[c.key] !== title) {
         title = SECTION_TITLE[c.key];
         group = h("div", { class: "sec-group", attrs: { role: "group", "aria-label": title } }, h("div", { class: "sec-title", text: title, attrs: { "aria-hidden": "true" } }));
@@ -871,21 +992,12 @@ register("choose", () => {
         {
           class: "sec-btn",
           attrs: { type: "button", "aria-pressed": String(c.key === chip) },
-          on: {
-            click: () => {
-              chip = c.key;
-              limits.clear();
-              list.scrollTop = 0;
-              renderChips();
-              renderList();
-            },
-          },
+          on: { click: () => selectChip(c.key) },
         },
         h("span", { class: "sec-l", text: c.label }),
         h("span", { class: "n", text: String(counts[c.key]) }),
       );
       b.dataset.chip = c.key;
-      // в Tab один раздел (выбранный), по остальным — стрелками
       b.tabIndex = c.key === chip ? 0 : -1;
       group.append(b);
     }
@@ -897,7 +1009,7 @@ register("choose", () => {
   function groupSection(key: GroupKey, title: string, items: RowDto[], extra: HTMLElement[], head: HTMLElement[] = []): HTMLElement {
     const btn = h("button", { class: "link", attrs: { type: "button" } });
     btn.addEventListener("click", () => {
-      const pick = groupPick(items, selectable, selected);
+      const pick = groupPick(currentGroupRows(items), selectable, selected);
       for (const id of pick.ids) setSelected(id, !pick.allOn);
       syncSelection();
     });
@@ -919,6 +1031,7 @@ register("choose", () => {
       items.length ? grid : null,
     );
     if (items.length > limit) sec.append(h("button", { class: "more-results", text: "Показать ещё " + Math.min(pageSize, items.length - limit),
+      attrs: { type: "button" },
       on: { click: () => {
         limits.set(key, limit + pageSize);
         renderList();
@@ -1032,6 +1145,7 @@ register("choose", () => {
     const p = panels.get(id)!;
     const chosenId = state.versions.get(id)?.id ?? null;
     const pick = (v: VersionDto | null) => {
+      p.choice_revision++;
       if (v) state.versions.set(id, { id: v.id, display: v.display });
       else state.versions.delete(id);
       if (!selected.has(id) && selectable(r)) setSelected(id, true);
@@ -1101,7 +1215,7 @@ register("choose", () => {
       if (find && ios) await findVersion(r, ios);
       return;
     }
-    panels.set(r.track_id, { loading: true, versions: [], more: false, error: null, found: null, waitUntil: null, listed: false });
+    panels.set(r.track_id, { loading: true, versions: [], more: false, error: null, found: null, waitUntil: null, listed: false, choice_revision: 0 });
     renderList();
     panelEls.get(r.track_id)?.querySelector<HTMLButtonElement>(".veropt")?.focus();
     if (find && ios) await findVersion(r, ios);
@@ -1131,32 +1245,91 @@ register("choose", () => {
     refreshPanel(r.track_id);
   }
 
-  /** «Найти подходящую»: самая новая версия, вышедшая до следующей iOS; найденная сразу выбрана. */
+  /** «Найти подходящую»: самая новая версия, вышедшая до следующей iOS; найденная сразу выбрана,
+   * если человек за время запроса не выбрал другую и не сменил Apple ID. */
   async function findVersion(r: RowDto, ios: string) {
     const p = panels.get(r.track_id);
-    if (!p) return;
+    if (!p || left || accountGeneration !== state.account_generation) return;
+    const revision = p.choice_revision;
+    const current = () => !left && panels.get(r.track_id) === p && accountGeneration === state.account_generation;
     p.loading = true;
     p.found = null;
     p.error = null;
     refreshPanel(r.track_id);
     try {
       const f = await call<FoundVersionDto>("find_version", { trackId: r.track_id });
-      p.found = f.wait_s ? null : foundMessage(f, ios);
-      if (f.wait_s) p.error = f.error ? errorText(f.error) : null;
-      startWait(r.track_id, f.wait_s);
-      if (f.version) {
-        const v = f.version;
-        if (!p.versions.some((x) => x.id === v.id)) p.versions = [...p.versions, v];
-        state.versions.set(r.track_id, { id: v.id, display: v.display });
-        if (!selected.has(r.track_id) && selectable(r)) setSelected(r.track_id, true);
-        renderTile(r.track_id);
+      if (!current()) return;
+      if (p.choice_revision === revision) {
+        p.found = f.wait_s ? null : foundMessage(f, ios);
+        if (f.wait_s) p.error = f.error ? errorText(f.error) : null;
+        startWait(r.track_id, f.wait_s);
+        if (f.version) {
+          const v = f.version;
+          if (!p.versions.some((x) => x.id === v.id)) p.versions = [...p.versions, v];
+          state.versions.set(r.track_id, { id: v.id, display: v.display });
+          if (!selected.has(r.track_id) && selectable(r)) setSelected(r.track_id, true);
+          renderTile(r.track_id);
+        }
       }
     } catch (e) {
-      p.error = errorText(asUiError(e));
+      if (!current()) return;
+      if (p.choice_revision === revision) p.error = errorText(asUiError(e));
     }
+    if (!current()) return;
     p.loading = false;
     refreshPanel(r.track_id);
     syncSelection();
+  }
+
+  function renderFilters() {
+    onlyRemovedBtn.hidden = chip === "removed";
+    onlyRemovedBtn.setAttribute("aria-pressed", String(onlyRemoved));
+    onlyUpdatesBtn.hidden = !withPhone || chip !== "phone";
+    onlyUpdatesBtn.setAttribute("aria-pressed", String(onlyUpdates));
+    compare.hidden = chip !== "history";
+    historySortBtn.hidden = chip !== "history";
+    historySortBtn.textContent = historySort === "date" ? "Сначала новые" : "По имени";
+    brandBar.hidden = chip === "phone";
+    for (const b of brandButtons) b.setAttribute("aria-pressed", String(selectedBrand === b.dataset.brand));
+  }
+
+  function resetAllFilters() {
+    searchRevision++;
+    search.value = query = "";
+    searchLinkBtn.hidden = true;
+    selectedBrand = null;
+    onlyRemoved = false;
+    onlyUpdates = false;
+    onlyMissing.checked = false;
+    limits.clear();
+    scheduleStore();
+    renderChips();
+    renderList();
+  }
+
+  function scheduleAutoCheck(sliced: { rows: RowDto[] }[]) {
+    clearTimeout(autoCheckTimer);
+    if (storeStatus === "loading") return;
+    const activeFilter = query.trim() !== "" || selectedBrand !== null;
+    const few = activeFilter ? idleRowsForAutoCheck(sliced, owned, 6) : [];
+    if (!few.length || !state.account) return;
+    autoCheckTimer = setTimeout(() => {
+      if (left || accountGeneration !== state.account_generation) return;
+      const next = new Map(owned);
+      let changed = false;
+      for (const id of few) {
+        const cur = next.get(id);
+        if (!cur || cur.kind === "idle") {
+          next.set(id, { kind: "checking" });
+          changed = true;
+        }
+      }
+      if (!changed) return;
+      owned = next;
+      for (const id of few) renderTile(id);
+      const ids = currentCheckingIds();
+      if (ids.length) void call("check_owned", { trackIds: ids, recheck: false }).catch(() => undefined);
+    }, 250);
   }
 
   function renderList() {
@@ -1167,27 +1340,30 @@ register("choose", () => {
     groupLinks.length = 0;
     progressEls.length = 0;
     if (!loaded) {
+      renderFilters();
       list.replaceChildren(h("p", { class: "loading" }, "Открываем…", h("span", { class: "spin", attrs: { "aria-hidden": "true" } })));
       renderBar();
       return;
     }
     const focusedId = (document.activeElement as HTMLElement | null)?.closest?.<HTMLElement>(".tile")?.dataset.id;
     savedShortcut.hidden = historyIds.size === 0;
-    savedShortcut.textContent = "Уже в истории · " + historyIds.size + " — посмотреть";
-    historyTab.textContent = "Из истории Apple ID · " + historyIds.size;
-    allTab.setAttribute("aria-pressed", String(!historyOnly));
-    historyTab.setAttribute("aria-pressed", String(historyOnly));
-    compare.hidden = !historyOnly;
+    savedShortcut.textContent = "Открыть сохранённую · " + historyIds.size;
     onlyMissing.disabled = purchaseIds === null;
-    compareLabel.textContent = purchaseIds === null ? "Сравнение доступно после загрузки покупок" : "Нет в обычных покупках";
-    const groups = historyOnly ? [{ key: "history" as const, title: "Из истории покупок", rows: rows.filter(row =>
-      historyIds.has(row.track_id) && matchesRow(row, query) && !(onlyMissing.checked && purchaseIds?.has(row.track_id)))
-      .sort((a, b) => a.name.localeCompare(b.name, "ru")) }] : visibleGroups(rows, chip, query, withPhone);
-    reportVisible(visibleChecks(groups.map(g => ({ ...g, rows: g.rows.slice(0, limits.get(g.key) ?? pageSize) })), owned));
+    if (purchaseIds === null) onlyMissing.checked = false;
+    compareLabel.textContent = purchaseIds === null
+      ? dto?.purchases_error
+        ? "Покупки не загрузились — сравнение недоступно"
+        : "Сравнение доступно после загрузки покупок"
+      : "Нет в обычных покупках";
+    renderFilters();
+    const opts = filterOpts();
+    const groups = visibleGroups(rows, chip, query, opts);
+    const sliced = groups.map((g) => ({ ...g, rows: g.rows.slice(0, limits.get(g.key) ?? pageSize) }));
+    const visibleCheckIds = visibleChecks(sliced, owned);
+    if (visibleCheckIds.length) reportVisible(visibleCheckIds);
     found.textContent = "Найдено " + groups.reduce((total, g) => total + g.rows.length, 0);
-    const plain = !historyOnly && chip === "all" && query.trim() === "";
+    const plain = (chip === "all" || chip === "available") && query.trim() === "" && selectedBrand === null && !onlyRemoved;
     const parts: HTMLElement[] = banners();
-    // колонки — один закреплённый заголовок над всеми группами
     const table = h(
       "div",
       { class: withPhone ? "tbl" : "tbl without-device" },
@@ -1196,21 +1372,10 @@ register("choose", () => {
     parts.push(table);
     for (const g of groups) {
       const extra: HTMLElement[] = [];
-      if (g.key === "catalog" && !g.rows.length && plain) extra.push(h("p", { class: "empty", text: "В каталоге пока нет приложений." }));
-      const head: HTMLElement[] = [];
-      if (g.key === "catalog" && g.rows.length && state.account) {
-        renderSweep();
-        head.push(sweepBox);
-      }
+      if (g.key === "catalog" && !g.rows.length && chip === "all" && plain) extra.push(h("p", { class: "empty", text: "В каталоге пока нет приложений." }));
       if (g.key === "buy" && plain) {
-        const purchases = rows.filter((r) => r.source === "purchase" || r.source === "saved");
-        if (purchasesLoading) {
-          extra.push(progressEl());
-        } else if (purchases.length === 0 && !dto?.purchases_error) {
-          extra.push(h("p", { class: "empty", text: "На этом Apple ID нет покупок для iPhone. Проверьте, тот ли это Apple ID." }));
-        }
+        if (purchasesLoading) extra.push(progressEl());
       }
-      // подсказка группы — под заголовком, до плиток: сначала что это, потом список
       if (g.key === "store") {
         if (storeStatus === "loading") extra.push(h("p", { class: "loading" }, "Ищем в App Store…", h("span", { class: "spin", attrs: { "aria-hidden": "true" } })));
         else if (storeStatus === "error") extra.push(h("p", { class: "note", text: "App Store не ответил" }));
@@ -1224,12 +1389,43 @@ register("choose", () => {
         if (g.rows.length) extra.push(h("p", { class: "note group-hint", text: SOURCE_HINT }));
       }
       if (g.key === "history" && g.rows.length) extra.push(h("p", { class: "note group-hint", text: HISTORY_HINT }));
-      if (g.rows.length || extra.length) table.append(groupSection(g.key, g.title, g.rows, extra, head));
+      if (g.rows.length || extra.length) table.append(groupSection(g.key, g.title, g.rows, extra));
     }
-    if (groups.every((g) => !g.rows.length) && !plain) {
-      parts.push(h("p", { class: "empty", text: query.trim() ? emptySearchText(query) : historyOnly && !historyIds.size ? "История пока пуста. Откройте страницу Apple, чтобы добавить ранее скачанные приложения." : "В этом фильтре нет приложений." }));
-      if ((query.trim() || historyOnly) && storeStatus !== "loading") parts.push(h("button", { class: "btn ghost small", text: "Проверить историю Apple ID", on: { click: openFind } }));
-      if (purchasesLoading) parts.push(progressEl());
+    if (groups.every((g) => !g.rows.length)) {
+      if (chip === "available" && plain && purchasesLoading) {
+        parts.push(progressEl());
+      } else {
+        const msg = query.trim()
+          ? emptySearchText(query)
+          : chip === "history" && !historyIds.size
+            ? "История пока пуста. Откройте страницу Apple, чтобы добавить ранее скачанные приложения."
+            : chip === "available" && !onlyRemoved && selectedBrand === null && !purchasesLoading
+              ? "Подтверждённых приложений пока нет. Проверьте «Удалённые из РФ» или загрузите «Историю Apple ID»."
+              : "По выбранным фильтрам ничего не найдено.";
+        parts.push(h("p", { class: "empty", text: msg }));
+        const actions = h("div", { class: "empty-actions" });
+        if (query.trim() || onlyRemoved || selectedBrand !== null || onlyUpdates || onlyMissing.checked) {
+          actions.append(h("button", { class: "btn ghost small", text: "Сбросить фильтры", attrs: { type: "button" }, on: { click: resetAllFilters } }));
+        }
+        if (chip !== "history" && storeStatus !== "loading") {
+          actions.append(
+            h("button", {
+              class: "btn ghost small",
+              text: "Проверить историю Apple ID",
+              attrs: { type: "button" },
+              on: { click: () => (historyIds.size > 0 ? showHistoryGroup() : openFind()) },
+            }),
+          );
+        }
+        if (targetPhone()) {
+          actions.append(h("button", { class: "btn ghost small", text: "Значки с iPhone", attrs: { type: "button" }, on: { click: safe(() => iconsDialog.open()) } }));
+        }
+        if (chip !== "removed" && !onlyRemoved) {
+          actions.append(h("button", { class: "btn ghost small", text: "Удалённые из РФ", attrs: { type: "button" }, on: { click: () => selectChip("removed") } }));
+        }
+        if (actions.childElementCount) parts.push(actions);
+        if (purchasesLoading) parts.push(progressEl());
+      }
     }
 
     list.replaceChildren(...parts);
@@ -1239,6 +1435,7 @@ register("choose", () => {
       if (curId !== null) tiles.get(curId)?.classList.add("cur");
     }
     syncSelection();
+    scheduleAutoCheck(sliced);
     void fetchIcons();
   }
 
@@ -1273,32 +1470,47 @@ register("choose", () => {
   function renderBar() {
     const items = chosen();
     const { count, size } = selectionSummary(items);
-    const hidden = historyOnly ? items.filter(r => !historyIds.has(r.track_id) || !matchesRow(r, query) || (onlyMissing.checked && purchaseIds?.has(r.track_id))).length : hiddenCount(items, chip, query, withPhone);
+    const hidden = hiddenCount(items, chip, query, filterOpts());
     const label = selectionLabel(count, hidden);
     countEl.textContent = reviewing ? selectionLabel(count, 0) : label;
     iconsBtn.disabled = !targetPhone();
     iconsBtn.title = iconsBtn.disabled ? "Выберите подключённый iPhone на предыдущем шаге" : "Прочитать значки экрана Домой";
-    reviewBtn.hidden = reviewing;
-    reviewBtn.disabled = count === 0;
-    startBtn.hidden = onlyBtn.hidden = !reviewing;
+    reviewBtn.hidden = count === 0 && !reviewing;
+    reviewBtn.textContent = reviewing ? "К поиску" : `Список (${count})`;
+    startBtn.hidden = onlyBtn.hidden = false;
     if (reviewing) {
+      const activeEl = document.activeElement as HTMLElement | null;
+      const focusedId = review.contains(activeEl) ? activeEl?.closest<HTMLElement>(".review-item")?.dataset.id ?? null : null;
       const target = targetPhone()?.name;
       review.replaceChildren(h("p", { class: "review-target", text: target ? "Установить на " + target + " или сохранить копии на компьютере." : NO_PHONE_HINT }),
-        ...items.map((r) => h("div", { class: "review-item" }, appIcon(r), h("div", {}, h("strong", { text: r.name }),
-          h("small", { text: state.versions.get(r.track_id)?.display || (toIphone() && tooOldNote(r.min_ios, phoneIos()) ? "Только скачивание · требуется более новая iOS" : r.has_saved_copy ? "Есть локальная копия" : "Скачать из покупок Apple ID") })),
-          h("button", { class: "link", text: "Убрать", attrs: { "aria-label": "Убрать " + r.name }, on: { click: () => { setSelected(r.track_id, false); syncSelection(); } } }))));
+        ...items.map((r, idx) => {
+          const picked = state.versions.get(r.track_id);
+          const subtitle = picked
+            ? (picked.display ?? "Выбранная версия")
+            : (toIphone() && tooOldNote(r.min_ios, phoneIos()) ? "Только скачивание · требуется более новая iOS" : r.has_saved_copy ? "Есть локальная копия" : "Скачать из покупок Apple ID");
+          return h("div", { class: "review-item", attrs: { "data-id": String(r.track_id) } }, appIcon(r), h("div", {}, h("strong", { text: r.name }),
+            h("small", { text: subtitle })),
+            h("button", { class: "link", text: "Убрать", attrs: { type: "button", "aria-label": "Убрать " + r.name }, on: { click: () => {
+              const nextFocus = items[idx + 1]?.track_id ?? items[idx - 1]?.track_id ?? null;
+              setSelected(r.track_id, false);
+              syncSelection();
+              if (nextFocus !== null) review.querySelector<HTMLButtonElement>(`.review-item[data-id="${nextFocus}"] button`)?.focus();
+              else heading.focus();
+            } } }));
+        }));
       if (!count) review.append(h("p", { class: "empty", text: "Ничего не выбрано. Вернитесь к поиску, чтобы добавить приложение." }));
+      if (focusedId) review.querySelector<HTMLButtonElement>(`.review-item[data-id="${focusedId}"] button`)?.focus();
     }
     sizeEl.textContent = count && size ? size : "";
     sizeEl.hidden = !sizeEl.textContent;
     clearBtn.hidden = count === 0;
     const bar = barState(count, !!targetPhone(), toIphone());
-    startBtn.disabled = bar.go.disabled;
+    startBtn.disabled = started || bar.go.disabled;
     startBtn.textContent = bar.go.text;
-    onlyBtn.disabled = bar.only.disabled;
+    onlyBtn.disabled = started || bar.only.disabled;
     onlyBtn.textContent = bar.only.text;
     barHint.textContent = bar.hint ?? "";
-    barHint.hidden = !reviewing || !bar.hint;
+    barHint.hidden = !bar.hint;
   }
 
   function clearAll() {
@@ -1310,6 +1522,12 @@ register("choose", () => {
     if (!rows.some((r) => r.track_id === ev.track_id)) return;
     owned = applyOwned(owned, ev);
     rows = applyOwnedRow(rows, ev);
+    if (ev.error || ev.owned !== true) {
+      autoSelect.delete(ev.track_id);
+    } else if (autoSelect.delete(ev.track_id)) {
+      const row = rows.find((r) => r.track_id === ev.track_id);
+      if (row && selectable(row)) setSelected(ev.track_id, true);
+    }
     if (!loaded) return;
     // ошибка «стоп» меняет все ждущие строки
     if (ev.error) renderList();
@@ -1328,6 +1546,7 @@ register("choose", () => {
   function onPurchases(d: RowsDto) {
     purchaseIds = d.purchase_ids ? new Set(d.purchase_ids) : null;
     dto = d;
+    if (d.history_rows?.length) indexHistory(d.history_rows);
     // покупки построены для прежнего источника, а человек уже выбрал другой: группу перестроить
     const { rows: incoming, stale } = purchasesForSource(rows, d.rows, d.source_udid, chosenSource);
     if (!stale) {
@@ -1341,7 +1560,6 @@ register("choose", () => {
       renderChips();
       renderList();
     }
-    // новые строки «С этого iPhone» проверяются вместе с ещё ждущими: новый вызов отменяет прежний
     if (stale && chosenSource) {
       // сбой перечитывания показываем, а не глотаем: иначе строки «С этого iPhone» молча старые
       void loadSource(chosenSource).catch((e) => {
@@ -1350,54 +1568,7 @@ register("choose", () => {
         renderChips();
         renderList();
       });
-      return;
     }
-    const phoneIds = idsToCheck(d.rows.filter((r) => r.source === "phone"));
-    if (phoneIds.length) void call("check_owned", { trackIds: pendingChecks(rows, owned) }).catch(() => undefined);
-  }
-
-  async function recheck(id: number) {
-    const ids = recheckIds(owned, id);
-    owned = new Map(owned).set(id, { kind: "checking" });
-    renderTile(id);
-    syncSelection();
-    await call("check_owned", { trackIds: ids });
-  }
-
-  function renderSweep() {
-    sweepBtn.hidden = !showSweepButton(sweep, !!state.account);
-    const text = sweepError ?? sweepText(sweep);
-    sweepStatus.textContent = text ?? "";
-    sweepStatus.hidden = !text;
-    sweepStatus.classList.toggle("error", !!sweepError);
-  }
-
-  /** «Проверить весь каталог»: Rust ставит все записи без свежего ответа в конец очереди. */
-  async function checkCatalog() {
-    const seq = ++sweepSeq;
-    sweepError = null;
-    // ждущие — как были (новая очередь заменяет прежнюю); строки с ошибкой — вместе со всем каталогом
-    const waiting = pendingChecks(rows, owned);
-    owned = retryCatalogErrors(rows, owned);
-    sweep = { checked: 0, total: 0, running: true };
-    renderList();
-    try {
-      const p = await call<SweepDto>("check_catalog", { trackIds: waiting });
-      if (seq === sweepSeq) sweep = p;
-    } catch (e) {
-      if (seq === sweepSeq) {
-        sweep = null;
-        sweepError = errorText(asUiError(e));
-      }
-    }
-    renderSweep();
-  }
-
-  function onCatalogCheck(p: SweepDto) {
-    sweepSeq++;
-    sweep = p;
-    sweepError = null;
-    renderSweep();
   }
 
   /** Строка из `add_by_link`: наверх, права есть, отмечена. */
@@ -1418,13 +1589,15 @@ register("choose", () => {
     }
     linkBusy = true;
     batchStop = false;
-    linkBtn.disabled = true;
+    linkBtn.disabled = searchLinkBtn.disabled = true;
     out.hidden = true;
     out.after(cancelBtn);
     cancelBtn.hidden = false;
+    let attempted = 0;
     const r = await runBatch(
       ids,
       async (id) => {
+        attempted++;
         takeLinkRow(await call<RowDto>("add_by_link", { link: String(id) }));
         if (left) return;
         renderChips();
@@ -1440,15 +1613,24 @@ register("choose", () => {
     out.textContent = batchText(r);
     out.hidden = false;
     linkBusy = false;
-    linkBtn.disabled = false;
+    linkBtn.disabled = searchLinkBtn.disabled = false;
     linkBtn.textContent = "Добавить";
-    if (!r.cancelled) takePending();
+    if (r.cancelled) {
+      // Текущий id уже завершился (успехом или ошибкой); не тронутые возвращаются в общую очередь.
+      const untouched = ids.slice(attempted);
+      if (untouched.length) {
+        state.pendingLinks = mergePending(untouched, state.pendingLinks);
+        refreshSidebar();
+      }
+    } else takePending();
   }
 
   /** Номера, перетащенные до «Выбора» или пока шло добавление. */
   function takePending() {
+    // Поздний ответ старого экрана не должен извлекать очередь нового/будущего «Выбора».
+    if (left || linkBusy) return;
     const next = state.pendingLinks;
-    if (!next.length || linkBusy) return;
+    if (!next.length) return;
     state.pendingLinks = [];
     state.dropNote = null;
     refreshSidebar();
@@ -1464,38 +1646,61 @@ register("choose", () => {
     if (d.ids.length) void addMany(d.ids, dropMsg);
   }
 
-  async function addLink(e: Event) {
-    e.preventDefault();
-    const link = linkInput.value.trim();
-    if (!link || linkBusy) return;
-    // несколько ссылок сразу — каждая по очереди
+  async function addTextLinks(raw: string, out: HTMLElement, btn: HTMLButtonElement): Promise<boolean> {
+    const link = raw.trim();
+    if (!link || linkBusy) return false;
     const ids = await call<number[]>("links_in_text", { text: link }).catch(() => [] as number[]);
+    if (left || accountGeneration !== state.account_generation) return false;
     if (ids.length > 1) {
-      linkInput.value = "";
-      return addMany(ids, linkMsg);
+      await addMany(ids, out);
+      return true;
     }
+    const prevLabel = btn.textContent ?? "";
     linkBusy = true;
-    linkBtn.disabled = true;
-    linkBtn.textContent = "Проверяем…";
-    linkMsg.hidden = true;
+    linkBtn.disabled = searchLinkBtn.disabled = true;
+    btn.textContent = "Проверяем…";
+    out.hidden = true;
+    let ok = false;
     try {
       takeLinkRow(await call<RowDto>("add_by_link", { link }));
-      linkInput.value = "";
-      renderChips();
-      renderList();
+      if (!left && accountGeneration === state.account_generation) {
+        renderChips();
+        renderList();
+      }
+      ok = true;
     } catch (err) {
-      linkMsg.textContent = errorText(asUiError(err));
-      linkMsg.hidden = false;
+      if (!left && accountGeneration === state.account_generation) {
+        out.textContent = errorText(asUiError(err));
+        out.hidden = false;
+      }
     }
     linkBusy = false;
-    linkBtn.disabled = false;
-    linkBtn.textContent = "Добавить";
+    linkBtn.disabled = searchLinkBtn.disabled = false;
+    btn.textContent = prevLabel;
     takePending();
+    return ok;
+  }
+
+  async function addLink(e: Event) {
+    e.preventDefault();
+    if (await addTextLinks(linkInput.value, linkMsg, linkBtn)) linkInput.value = "";
+  }
+
+  async function addFromSearch() {
+    if (await addTextLinks(search.value, dropMsg, searchLinkBtn)) {
+      search.value = query = "";
+      searchLinkBtn.hidden = true;
+      storeAnswered = null;
+      scheduleStore();
+      renderChips();
+      renderList();
+    }
   }
 
   /** «Вернуть» или «Только скачать» (`downloadOnly`: в «Мои приложения», на телефон не ставить).
    * «Вернуть»: последняя версия, которой нужна iOS новее телефона, только скачивается. */
   async function start(downloadOnly: boolean) {
+    if (started) return;
     const items = chosen();
     if (items.length === 0) return;
     if (!downloadOnly && !targetPhone()) return;
@@ -1517,14 +1722,17 @@ register("choose", () => {
       }
       const ids = batch.map((r) => r.track_id);
       try {
-        state.run = await call<RunDto>("start", { items: batch.map((r) => [r.track_id, r.name]), sameAppleId: state.sameAppleId ?? true, downloadOnly: only, versions: startVersions(ids, state.versions) });
+        const run = await call<RunDto>("start", { items: batch.map((r) => [r.track_id, r.name]), sameAppleId: state.sameAppleId ?? true, downloadOnly: only, versions: startVersions(ids, state.versions) });
+        if (accountGeneration !== state.account_generation) return;
+        state.run = run;
       } catch {
         // start в Rust не падает; на всякий случай строки остаются «В очереди»
+        if (accountGeneration !== state.account_generation) return;
       }
     }
     // выбор версии — на один запуск: Rust помнит его для «Повторить»
     for (const r of items) state.versions.delete(r.track_id);
-    go("done");
+    go_if_current(mounted, "done");
   }
 
   async function loadPurchases() {
@@ -1537,27 +1745,34 @@ register("choose", () => {
   }
 
   async function load() {
+    const isCurrent = () => !left && accountGeneration === state.account_generation;
     renderList();
     state.newIds = new Set(await call<number[]>("release_badges").catch(() => [] as number[]));
+    if (!isCurrent()) return;
     const phone = targetPhone();
     if (state.withPhone && phone) {
       try {
         await call<InstalledDto[]>("installed_apps", { udid: phone.udid });
+        if (!isCurrent()) return;
         withPhone = true;
       } catch (e) {
+        if (!isCurrent()) return;
         installedError = asUiError(e);
         await call("clear_installed").catch(() => undefined);
       }
     } else {
       await call("clear_installed").catch(() => undefined);
     }
+    if (!isCurrent()) return;
     try {
       const d = await call<RowsDto>("load_catalog_rows");
+      if (!isCurrent()) return;
       // найденное в истории этим Apple ID раньше — снова на экране (и проверяется вместе со всем)
       indexHistory(d.history_rows ?? []);
       indexHistory(keptHistory(state.history, state.account?.email ?? null));
       rows = withSaved(d.rows);
     } catch (err) {
+      if (!isCurrent()) return;
       indexHistory(keptHistory(state.history, state.account?.email ?? null));
       rows = withSaved([]);
       dropMsg.textContent = errorText(asUiError(err));
@@ -1565,85 +1780,167 @@ register("choose", () => {
     }
     owned = initialOwned(rows);
     loaded = true;
+    if (pendingHistoryOutcome) {
+      const pending = pendingHistoryOutcome;
+      pendingHistoryOutcome = null;
+      applyHistoryOutcome(pending);
+    }
 
     renderPhoneCard();
     renderChips();
     renderList();
-    const ids = idsToCheck(rows);
-    if (ids.length) await call("check_owned", { trackIds: ids });
     await loadPurchases();
+    if (!isCurrent()) return;
     takePending();
   }
 
   const iconStatus = h("p", { class: "note", attrs: { role: "status" } });
+  function setIconStatus(text: string, isError = false) {
+    iconStatus.className = isError ? "error" : "note";
+    iconStatus.setAttribute("role", isError ? "alert" : "status");
+    iconStatus.textContent = text;
+  }
   const iconsDialog = homeIconPicker(async (icon: HomeIcon, deviceId) => {
+    const isCurrent = () => !left && accountGeneration === state.account_generation;
+    if (!isCurrent()) return;
     closeFind();
     const revision = ++searchRevision;
-    const show = (term: string) => {
+    const applyFound = (term: string, runStoreSearch: boolean, matched?: RowDto) => {
       query = search.value = term;
-      historyOnly = false;
-      chip = "all";
+      searchLinkBtn.hidden = !looksLikeLink(query);
+      if (matched) {
+        selectedBrand = null;
+        onlyRemoved = false;
+        onlyUpdates = false;
+        if (chip === "history" && !historyIds.has(matched.track_id)) chip = "available";
+        if (chip === "phone" && matched.installed_version === null) chip = "available";
+      } else {
+        chip = "all";
+      }
       chips.hidden = false;
-      scheduleStore();
+      if (runStoreSearch) scheduleStore();
+      else {
+        clearTimeout(storeTimer);
+        storeReq++;
+      }
       renderChips();
       renderList();
       list.scrollTop = 0;
     };
-    const local = rows.find((r) => r.bundle_id === icon.bundle_id || r.track_id === deviceId);
-    show(local?.name ?? icon.name);
-    iconStatus.textContent = "";
+    const local =
+      rows.find((r) => r.bundle_id.toLowerCase() === icon.bundle_id.toLowerCase() || (deviceId !== null && r.track_id === deviceId)) ??
+      ([...icon.name.trim()].length >= 3
+        ? rows.find((r) => matchesQuery(r.name, icon.name) || r.aliases.some((a) => matchesQuery(a, icon.name)))
+        : undefined);
+    applyFound(local?.name ?? icon.name, !local, local);
+    setIconStatus("");
     if (local) return;
+    setIconStatus("Ищем приложение в App Store…");
     try {
       const id = deviceId ?? await call<number | null>("lookup_icon", { bundleId: icon.bundle_id });
-      if (!id || left || revision !== searchRevision) return;
+      if (!isCurrent() || revision !== searchRevision) return;
+      if (!id) {
+        setIconStatus(`Приложение «${icon.name}» не найдено в App Store — проверьте «Историю покупок» или добавьте по ссылке.`);
+        return;
+      }
       const known = rows.find((r) => r.track_id === id);
-      if (known) return show(known.name);
+      if (known) {
+        setIconStatus("");
+        return applyFound(known.name, false, known);
+      }
       const row = await call<RowDto>("add_by_link", { link: String(id) });
-      if (left || revision !== searchRevision) return;
+      if (!isCurrent() || revision !== searchRevision) return;
       rows = withSaved(addLinkRow(rows, row));
       owned.set(id, { kind: "yes" });
-      show(row.name);
+      setIconStatus("");
+      applyFound(row.name, false, row);
     } catch (e) {
-      if (!left && revision === searchRevision) iconStatus.textContent = errorText(asUiError(e));
+      if (isCurrent() && revision === searchRevision) setIconStatus(errorText(asUiError(e)), true);
     }
-  });
-  const iconsBtn = h("button", { class: "btn ghost small", text: "Значки с iPhone", on: { click: safe(iconsDialog.open) } });
+  }, () => withPhone);
   const heading = h("h2", { text: "Приложения" });
   const searchBox = h("label", { class: "searchbox" }, searchIcon(), search);
-  function selectCollection(saved: boolean) {
-    historyOnly = saved;
-    chip = "all";
-    chips.hidden = saved;
-    limits.clear();
-    list.scrollTop = 0;
-    scheduleStore();
-    renderChips();
-    renderList();
-  }
-  const allTab = h("button", { text: "Все приложения", attrs: { "aria-pressed": "true" }, on: { click: () => selectCollection(false) } });
-  const historyTab = h("button", { text: "Из истории Apple ID", attrs: { "aria-pressed": "false" }, on: { click: () => selectCollection(true) } });
+  const onlyRemovedBtn = h("button", {
+    class: "filter-pill",
+    text: "Только удалённые из App Store",
+    attrs: { type: "button", "aria-pressed": "false" },
+    on: {
+      click: () => {
+        onlyRemoved = !onlyRemoved;
+        limits.clear();
+        list.scrollTop = 0;
+        renderList();
+      },
+    },
+  });
+  const onlyUpdatesBtn = h("button", {
+    class: "filter-pill",
+    text: "Есть новее",
+    attrs: { type: "button", "aria-pressed": "false" },
+    on: {
+      click: () => {
+        onlyUpdates = !onlyUpdates;
+        limits.clear();
+        list.scrollTop = 0;
+        renderList();
+      },
+    },
+  });
+  onlyUpdatesBtn.hidden = true;
   const onlyMissing = h("input", { attrs: { type: "checkbox" }, on: { change: () => { limits.clear(); list.scrollTop = 0; renderList(); } } });
   const compareLabel = h("span");
   const compare = h("label", { class: "history-compare" }, onlyMissing, compareLabel);
   compare.hidden = true;
-  const collections = h("div", { class: "collection-nav", attrs: { role: "group", "aria-label": "Источник приложений" } }, allTab, historyTab);
-  const searchTools = h("div", { class: "search-tools" },
-    h("div", { class: "search-entry" }, searchBox, findLink),
-    h("div", { class: "collection-bar" }, collections, compare, found));
-  findMore.insertBefore(h("div", { class: "fm-row" }, h("div", { class: "fm-text" },
-    h("b", { text: "Экран «Домой»" }), h("span", { class: "note", text: "Найдите приложение по значку на подключённом iPhone." })), iconsBtn), linkForm);
-  findMore.append(switchId);
+  const historySortBtn = h("button", {
+    class: "filter-pill",
+    text: "Сначала новые",
+    attrs: { type: "button" },
+    on: {
+      click: () => {
+        historySort = historySort === "date" ? "name" : "date";
+        limits.clear();
+        list.scrollTop = 0;
+        renderList();
+      },
+    },
+  });
+  historySortBtn.hidden = true;
+  const brandButtons = BRAND_FILTERS.map((b) => {
+    const btn = h("button", {
+      class: "brand-chip",
+      text: b.label,
+      attrs: { type: "button", "aria-pressed": "false", "data-brand": b.key },
+      on: {
+        click: () => {
+          searchRevision++;
+          selectedBrand = selectedBrand === b.key ? null : b.key;
+          limits.clear();
+          list.scrollTop = 0;
+          renderList();
+        },
+      },
+    });
+    return btn;
+  });
+  const brandBar = h("div", { class: "brand-chips", attrs: { role: "group", "aria-label": "Быстрые фильтры по банкам и сервисам" } }, ...brandButtons);
+  const searchTools = h(
+    "div",
+    { class: "search-tools" },
+    h("div", { class: "search-entry" }, searchBox, searchLinkBtn, findLink),
+    h("div", { class: "filter-bar" }, onlyRemovedBtn, onlyUpdatesBtn, compare, historySortBtn, found),
+    brandBar,
+  );
   const main = h("div", { class: "choose-main" }, list, inspector);
   const review = h("section", { class: "scroll review-list", attrs: { "aria-label": "Выбранные приложения" } });
-  const reviewBtn = h("button", { class: "btn go", text: "К восстановлению", on: { click: () => setReview(true) } });
-  const back = h("button", { class: "link", text: "Назад", on: { click: () => reviewing ? setReview(false) : !findMore.hidden ? closeFind() : go("phone") } });
+  const reviewBtn = h("button", { class: "btn ghost", text: "Список (0)", attrs: { type: "button" }, on: { click: () => setReview(!reviewing) } });
+  const back = h("button", { class: "link", text: "Назад", attrs: { type: "button" }, on: { click: () => reviewing ? setReview(false) : go("phone") } });
   function setReview(value: boolean) {
     findMore.hidden = true;
     reviewing = value;
     heading.textContent = value ? "К восстановлению" : "Приложения";
     searchTools.hidden = searchBox.hidden = main.hidden = chips.hidden = iconStatus.hidden = value;
-    chips.hidden = value || historyOnly;
     review.hidden = !value;
+    footer.hidden = false;
     back.textContent = value ? "К поиску" : "Назад";
     renderBar();
     heading.focus();
@@ -1665,6 +1962,7 @@ register("choose", () => {
     // «Вернуть» зависит от того, есть ли куда ставить: панель и карточка телефона — на каждое событие
     renderBar();
     renderPhoneCard();
+    iconsDialog.onPhones();
     const key = state.phones.map((p) => p.udid).join(",");
     if (key === phonesKey) return;
     phonesKey = key;
@@ -1677,21 +1975,28 @@ register("choose", () => {
     onPhones,
     onPurchasesProgress,
     onPurchases,
-    onCatalogCheck,
     onDrop,
     onNewReleases: () => {
       if (loaded) renderList();
     },
     onHistoryProgress,
     onHistory,
+    onAccount: () => {
+      if (accountGeneration === state.account_generation) return;
+      // Локальные rows/selected принадлежат прежнему Apple ID: полный remount, а не подмена подписи.
+      go(state.account ? "choose" : "accounts");
+    },
     // Уход с «Выбора» останавливает проверку прав: пустой список отменяет идущую.
     leave: () => {
       left = true;
+      iconsDialog.close();
       clearTimeout(storeTimer);
+      clearTimeout(autoCheckTimer);
+      autoSelect.clear();
       storeReq++;
       clearTimeout(visibleTimer);
       for (const t of waitTimers.values()) clearInterval(t);
-      if (!started) state.choice = { selected: [...selected] };
+      if (!started && accountGeneration === state.account_generation) state.choice = { selected: [...selected] };
       void call("check_owned", { trackIds: [] }).catch(() => undefined);
     },
   };

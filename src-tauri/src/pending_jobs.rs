@@ -71,7 +71,11 @@ struct FileData {
 /// Установлено, ошибка и «Сохранено» у «Только скачать» — итог.
 pub fn unfinished(state: &JobState, download_only: bool) -> bool {
     match state {
-        JobState::Queued | JobState::Downloading { .. } | JobState::Waiting { .. } | JobState::Paused | JobState::Installing { .. } => true,
+        JobState::Queued
+        | JobState::Downloading { .. }
+        | JobState::Waiting { .. }
+        | JobState::Paused
+        | JobState::Installing { .. } => true,
         JobState::Saved { .. } => !download_only,
         JobState::Installed | JobState::Failed { .. } => false,
     }
@@ -90,7 +94,12 @@ pub fn merge(unclaimed: &[PendingJob], live: &[PendingJob]) -> Vec<PendingJob> {
             out.push(u.clone());
         }
     }
-    out.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.account.to_lowercase().cmp(&b.account.to_lowercase())).then(a.track_id.cmp(&b.track_id)));
+    out.sort_by(|a, b| {
+        a.seq
+            .cmp(&b.seq)
+            .then(a.account.to_lowercase().cmp(&b.account.to_lowercase()))
+            .then(a.track_id.cmp(&b.track_id))
+    });
     out
 }
 
@@ -149,7 +158,6 @@ pub fn batches(jobs: &[PendingJob]) -> Vec<Batch> {
     out
 }
 
-
 /// Разбор файла. Битый — пустой список; записи без Apple ID или с неверным trackId выпадают.
 fn parse(text: &str) -> Vec<PendingJob> {
     serde_json::from_str::<FileData>(text)
@@ -178,9 +186,18 @@ pub struct PendingStore {
 impl PendingStore {
     /// Читает файл; нет его или он битый — пусто.
     pub fn open(path: PathBuf) -> Self {
-        let jobs = std::fs::read_to_string(&path).map(|t| parse(&t)).unwrap_or_default();
+        let jobs = std::fs::read_to_string(&path)
+            .map(|t| parse(&t))
+            .unwrap_or_default();
         let next = jobs.iter().map(|j| j.seq).max().unwrap_or(0) + 1;
-        Self { path: Some(path), inner: Mutex::new(Inner { unclaimed: jobs.clone(), written: jobs }), seq: next.into() }
+        Self {
+            path: Some(path),
+            inner: Mutex::new(Inner {
+                unclaimed: jobs.clone(),
+                written: jobs,
+            }),
+            seq: next.into(),
+        }
     }
 
     /// Номер постановки нового задания: растёт и между запусками.
@@ -191,26 +208,43 @@ impl PendingStore {
     /// Отложенные задания Apple ID `email`, кроме тех, что уже идут (`live`): для баннера.
     pub fn offered(&self, email: &str, live: &HashSet<i64>) -> Vec<PendingJob> {
         let inner = self.inner.lock().unwrap();
-        inner.unclaimed.iter().filter(|j| same_id(&j.account, email) && !live.contains(&j.track_id)).cloned().collect()
+        inner
+            .unclaimed
+            .iter()
+            .filter(|j| same_id(&j.account, email) && !live.contains(&j.track_id))
+            .cloned()
+            .collect()
     }
 
     /// «Продолжить»: отложенные задания `email` (кроме уже идущих `live`) забираются в работу.
     pub fn claim(&self, email: &str, live: &HashSet<i64>) -> Vec<PendingJob> {
         let mut inner = self.inner.lock().unwrap();
-        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut inner.unclaimed).into_iter().partition(|j| same_id(&j.account, email));
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut inner.unclaimed)
+            .into_iter()
+            .partition(|j| same_id(&j.account, email));
         inner.unclaimed = rest;
-        mine.into_iter().filter(|j| !live.contains(&j.track_id)).collect()
+        mine.into_iter()
+            .filter(|j| !live.contains(&j.track_id))
+            .collect()
     }
 
     /// «Забыть» (баннер или сам Apple ID): отложенные задания `email` больше не предлагаются.
     pub fn forget(&self, email: &str) {
-        self.inner.lock().unwrap().unclaimed.retain(|j| !same_id(&j.account, email));
+        self.inner
+            .lock()
+            .unwrap()
+            .unclaimed
+            .retain(|j| !same_id(&j.account, email));
     }
 
     /// Задания `ids` Apple ID `email` начаты заново («Вернуть»): отложенные копии не нужны —
     /// иначе после их конца они снова всплыли бы в баннере.
     pub fn unclaim(&self, email: &str, ids: &HashSet<i64>) {
-        self.inner.lock().unwrap().unclaimed.retain(|j| !(same_id(&j.account, email) && ids.contains(&j.track_id)));
+        self.inner
+            .lock()
+            .unwrap()
+            .unclaimed
+            .retain(|j| !(same_id(&j.account, email) && ids.contains(&j.track_id)));
     }
 
     /// Смена Apple ID убрала ждущие задания из очереди: они остаются в файле до возвращения в него.
@@ -242,7 +276,9 @@ impl PendingStore {
             return;
         }
         if let Some(p) = &self.path {
-            let r = serde_json::to_vec(&FileData { jobs: all.clone() }).map_err(|e| e.to_string()).and_then(|b| crate::accounts::write_atomic(p, &b));
+            let r = serde_json::to_vec(&FileData { jobs: all.clone() })
+                .map_err(|e| e.to_string())
+                .and_then(|b| crate::accounts::write_atomic(p, &b));
             if let Err(e) = r {
                 crate::log::write("pending jobs", &e);
                 return;
@@ -258,7 +294,16 @@ mod tests {
     use crate::errors::AppError;
 
     fn job(id: i64, account: &str) -> PendingJob {
-        PendingJob { track_id: id, name: format!("App {id}"), download_only: false, version: None, udid: Some("UDID-1".into()), account: account.into(), seq: id as u64, size_bytes: None }
+        PendingJob {
+            track_id: id,
+            name: format!("App {id}"),
+            download_only: false,
+            version: None,
+            udid: Some("UDID-1".into()),
+            account: account.into(),
+            seq: id as u64,
+            size_bytes: None,
+        }
     }
 
     fn ids(list: &[PendingJob]) -> Vec<i64> {
@@ -271,25 +316,64 @@ mod tests {
             (3, JobState::Downloading { bytes: 5 }),
             (1, JobState::Queued),
             (2, JobState::Installed),
-            (4, JobState::Saved { path: "/4.ipa".into() }),
+            (
+                4,
+                JobState::Saved {
+                    path: "/4.ipa".into(),
+                },
+            ),
             (-7, JobState::Queued),
         ]
         .into();
-        let names = HashMap::from([(1, "Банк".to_string()), (3, "Такси".to_string()), (4, "Карты".to_string())]);
+        let names = HashMap::from([
+            (1, "Банк".to_string()),
+            (3, "Такси".to_string()),
+            (4, "Карты".to_string()),
+        ]);
         let only = HashSet::from([4]);
         let versions = HashMap::from([(3, "812".to_string())]);
         let meta = HashMap::from([
-            (1, Meta { seq: 8, size_bytes: Some(300), udid: Some("U1".into()), pinned: false }),
-            (3, Meta { seq: 4, size_bytes: None, udid: Some("U3".into()), pinned: true }),
+            (
+                1,
+                Meta {
+                    seq: 8,
+                    size_bytes: Some(300),
+                    udid: Some("U1".into()),
+                    pinned: false,
+                },
+            ),
+            (
+                3,
+                Meta {
+                    seq: 4,
+                    size_bytes: None,
+                    udid: Some("U3".into()),
+                    pinned: true,
+                },
+            ),
         ]);
-        let got = live(&Live { jobs: &jobs, names: &names, download_only: &only, versions: &versions, account: "me@example.com", meta: &meta });
-        assert_eq!(ids(&got), [3, 1], "итоги, «Сохранено» у «Только скачать» и копии — не в счёт; порядок постановки");
+        let got = live(&Live {
+            jobs: &jobs,
+            names: &names,
+            download_only: &only,
+            versions: &versions,
+            account: "me@example.com",
+            meta: &meta,
+        });
+        assert_eq!(
+            ids(&got),
+            [3, 1],
+            "итоги, «Сохранено» у «Только скачать» и копии — не в счёт; порядок постановки"
+        );
         let got: Vec<PendingJob> = got.into_iter().rev().collect();
         assert_eq!(got[0].name, "Банк");
         assert_eq!(got[1].version.as_deref(), Some("812"));
         assert_eq!((got[0].size_bytes, got[1].size_bytes), (Some(300), None));
         // телефон — свой у каждого задания, с постановки, а не нынешняя цель
-        assert_eq!((got[0].udid.as_deref(), got[1].udid.as_deref()), (Some("U1"), Some("U3")));
+        assert_eq!(
+            (got[0].udid.as_deref(), got[1].udid.as_deref()),
+            (Some("U1"), Some("U3"))
+        );
         assert!(got.iter().all(|j| j.account == "me@example.com"));
     }
 
@@ -309,9 +393,19 @@ mod tests {
         let d = with_seq(job(9, "me@example.com"), 13);
         let got = batches(&[d, b, c, a]);
         assert_eq!(got.len(), 3);
-        assert_eq!(got[0], (false, vec![(1, "App 1".into())], vec![(1, "5".into())]));
+        assert_eq!(
+            got[0],
+            (false, vec![(1, "App 1".into())], vec![(1, "5".into())])
+        );
         assert_eq!(got[1], (true, vec![(2, "App 2".into())], vec![]));
-        assert_eq!(got[2], (false, vec![(3, "App 3".into()), (9, "App 9".into())], vec![]));
+        assert_eq!(
+            got[2],
+            (
+                false,
+                vec![(3, "App 3".into()), (9, "App 9".into())],
+                vec![]
+            )
+        );
         assert!(batches(&[]).is_empty());
     }
 
@@ -323,7 +417,10 @@ mod tests {
         let first = s.next_seq();
         assert!(s.next_seq() > first);
         // поставили 30, потом 5: в файле и после перезапуска — тот же порядок, не по trackId
-        s.sync(&[with_seq(job(30, "me@example.com"), 1), with_seq(job(5, "me@example.com"), 2)]);
+        s.sync(&[
+            with_seq(job(30, "me@example.com"), 1),
+            with_seq(job(5, "me@example.com"), 2),
+        ]);
         let s = PendingStore::open(path);
         assert_eq!(ids(&s.offered("me@example.com", &HashSet::new())), [30, 5]);
         assert!(s.next_seq() > 2, "новые номера — после записанных");
@@ -347,46 +444,101 @@ mod tests {
     #[test]
     fn place_never_picks_another_phone_for_a_pinned_job() {
         let connected = ["U2".to_string()];
-        let pinned = |u: &str| Meta { udid: Some(u.into()), pinned: true, ..Meta::default() };
-        assert_eq!(place(&pinned("U2"), false, &connected), Place::Phone("U2".into()));
-        assert_eq!(place(&pinned("U9"), false, &connected), Place::Hold, "телефона задания нет — ждёт его");
+        let pinned = |u: &str| Meta {
+            udid: Some(u.into()),
+            pinned: true,
+            ..Meta::default()
+        };
+        assert_eq!(
+            place(&pinned("U2"), false, &connected),
+            Place::Phone("U2".into())
+        );
+        assert_eq!(
+            place(&pinned("U9"), false, &connected),
+            Place::Hold,
+            "телефона задания нет — ждёт его"
+        );
         // обычное задание — на цель очереди, как раньше
-        let normal = Meta { udid: Some("U9".into()), ..Meta::default() };
+        let normal = Meta {
+            udid: Some("U9".into()),
+            ..Meta::default()
+        };
         assert_eq!(place(&normal, false, &connected), Place::Target);
-        assert_eq!(place(&pinned("U2"), true, &connected), Place::Hold, "«Только скачать» не ставит");
+        assert_eq!(
+            place(&pinned("U2"), true, &connected),
+            Place::Hold,
+            "«Только скачать» не ставит"
+        );
         assert_eq!(place(&Meta::default(), true, &connected), Place::Hold);
     }
 
     #[test]
     fn unfinished_states() {
-        for st in [JobState::Queued, JobState::Downloading { bytes: 1 }, JobState::Waiting { seconds: 2 }, JobState::Paused, JobState::Installing { percent: 3 }] {
+        for st in [
+            JobState::Queued,
+            JobState::Downloading { bytes: 1 },
+            JobState::Waiting { seconds: 2 },
+            JobState::Paused,
+            JobState::Installing { percent: 3 },
+        ] {
             assert!(unfinished(&st, false) && unfinished(&st, true), "{st:?}");
         }
-        let saved = JobState::Saved { path: "/x.ipa".into() };
+        let saved = JobState::Saved {
+            path: "/x.ipa".into(),
+        };
         assert!(unfinished(&saved, false), "скачано, ждёт телефона");
-        assert!(!unfinished(&saved, true), "«Только скачать»: сохранено — итог");
+        assert!(
+            !unfinished(&saved, true),
+            "«Только скачать»: сохранено — итог"
+        );
         assert!(!unfinished(&JobState::Installed, false));
-        assert!(!unfinished(&JobState::Failed { error: AppError::Timeout, saved: None }, false));
+        assert!(!unfinished(
+            &JobState::Failed {
+                error: AppError::Timeout,
+                saved: None
+            },
+            false
+        ));
     }
 
     #[test]
     fn merge_prefers_live_and_keeps_other_accounts() {
         let mut live = job(1, "me@example.com");
         live.version = Some("777".into());
-        let unclaimed = vec![job(1, "ME@example.com"), job(2, "me@example.com"), job(1, "other@example.com")];
+        let unclaimed = vec![
+            job(1, "ME@example.com"),
+            job(2, "me@example.com"),
+            job(1, "other@example.com"),
+        ];
         let all = merge(&unclaimed, &[live.clone()]);
         assert_eq!(all.len(), 3);
-        assert!(all.contains(&live), "живое главнее отложенного того же Apple ID");
+        assert!(
+            all.contains(&live),
+            "живое главнее отложенного того же Apple ID"
+        );
         assert!(all.contains(&job(1, "other@example.com")));
         // порядок не зависит от порядка входа
-        assert_eq!(merge(&unclaimed.iter().rev().cloned().collect::<Vec<_>>(), &[live]), all);
+        assert_eq!(
+            merge(
+                &unclaimed.iter().rev().cloned().collect::<Vec<_>>(),
+                &[live]
+            ),
+            all
+        );
     }
 
     #[test]
     fn parse_drops_garbage() {
         assert!(parse("not json").is_empty());
         assert!(parse("{}").is_empty());
-        let text = serde_json::to_string(&FileData { jobs: vec![job(1, "a@example.com"), job(-5, "a@example.com"), job(2, " ")] }).unwrap();
+        let text = serde_json::to_string(&FileData {
+            jobs: vec![
+                job(1, "a@example.com"),
+                job(-5, "a@example.com"),
+                job(2, " "),
+            ],
+        })
+        .unwrap();
         assert_eq!(ids(&parse(&text)), [1]);
     }
 
@@ -401,7 +553,11 @@ mod tests {
         // «перезапуск»
         let s = PendingStore::open(path.clone());
         assert_eq!(ids(&s.offered("ME@example.com", &HashSet::new())), [1, 2]);
-        assert_eq!(ids(&s.offered("me@example.com", &HashSet::from([2]))), [1], "идущее не предлагается");
+        assert_eq!(
+            ids(&s.offered("me@example.com", &HashSet::from([2]))),
+            [1],
+            "идущее не предлагается"
+        );
         assert_eq!(ids(&s.offered("other@example.com", &HashSet::new())), [9]);
         // «Продолжить» у me: забраны в работу, other ждёт
         let got = s.claim("me@example.com", &HashSet::new());
@@ -416,7 +572,11 @@ mod tests {
         s.sync(&[]);
         let s = PendingStore::open(path);
         assert!(s.offered("other@example.com", &HashSet::new()).is_empty());
-        assert_eq!(ids(&s.offered("me@example.com", &HashSet::new())), [2], "отложенное me не тронуто");
+        assert_eq!(
+            ids(&s.offered("me@example.com", &HashSet::new())),
+            [2],
+            "отложенное me не тронуто"
+        );
     }
 
     /// Снимок очереди берётся под замком файла: старый снимок, снятый раньше, не запишется
@@ -438,7 +598,11 @@ mod tests {
         rx.recv().unwrap();
         s.sync_with(|| Some(vec![])); // задание 1 кончилось — снимок новее
         a.join().unwrap();
-        assert!(PendingStore::open(path).offered("me@example.com", &HashSet::new()).is_empty());
+        assert!(
+            PendingStore::open(path)
+                .offered("me@example.com", &HashSet::new())
+                .is_empty()
+        );
     }
 
     /// Пока список тот же, файл не переписывается (прогресс скачивания идёт дважды в секунду).
@@ -453,7 +617,10 @@ mod tests {
         assert!(!path.exists());
         s.sync(&[]);
         assert!(path.exists());
-        assert!(!t.path().join(".pending-jobs.json.app-restore.tmp").exists(), "атомарная запись прибрала за собой");
+        assert!(
+            !t.path().join(".pending-jobs.json.app-restore.tmp").exists(),
+            "атомарная запись прибрала за собой"
+        );
     }
 
     /// Начатое заново («Вернуть») из отложенных убирается: после конца не всплывает в баннере.

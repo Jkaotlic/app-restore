@@ -2,8 +2,6 @@ name: build
 
 on:
   push:
-    branches: [main]
-    paths: ["src-tauri/tauri.conf.json", ".github/workflows/build.yml"]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -11,21 +9,50 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-${{ github.sha }}
+  group: build-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   macos:
-    permissions:
-      contents: write
     runs-on: macos-15-intel
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      sha256: ${{ steps.dmg.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify version manifests and tag
+        id: ver
+        run: |
+          set -euo pipefail
+          PKG_VER="$(node -p "require('./package.json').version")"
+          TAURI_VER="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          CARGO_VER="$(sed -nE 's/^version = "([^"]+)"/\1/p' src-tauri/Cargo.toml | head -n1)"
+          if [[ ! "$PKG_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid non-semver version in package.json: $PKG_VER" >&2
+            exit 1
+          fi
+          if [[ "$PKG_VER" != "$TAURI_VER" || "$PKG_VER" != "$CARGO_VER" ]]; then
+            echo "Manifest version mismatch: package.json=$PKG_VER tauri.conf.json=$TAURI_VER Cargo.toml=$CARGO_VER" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" != "v$PKG_VER" ]]; then
+            echo "Tag (${GITHUB_REF_NAME:-}) and application version (v$PKG_VER) differ" >&2
+            exit 1
+          fi
+          echo "version=$PKG_VER" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "22"
+          node-version: "22.22.2"
           cache: npm
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
@@ -50,8 +77,8 @@ jobs:
       - name: Tests
         run: |
           npm test
-          (cd src-tauri && cargo test)
-          python3 -m unittest scripts/test_catalog_check.py scripts/test_import_candidates.py
+          (cd src-tauri && cargo test --locked)
+          python3 -m unittest discover -s scripts -p 'test_*.py'
 
       - name: Build universal dmg
         run: npm run tauri build -- --target universal-apple-darwin --bundles dmg
@@ -60,19 +87,20 @@ jobs:
         id: dmg
         run: |
           set -euo pipefail
-          VERSION="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          VERSION="${{ steps.ver.outputs.version }}"
           SRC="$(ls src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg | head -n1)"
           # GitHub strips Cyrillic from asset names, so publish under an ASCII name
           OUT="$RUNNER_TEMP/Vernut-prilozheniya_${VERSION}_macOS_universal.dmg"
           cp "$SRC" "$OUT"
           MNT="$(mktemp -d)"
+          trap 'hdiutil detach "$MNT" >/dev/null 2>&1 || true; rmdir "$MNT" 2>/dev/null || true' EXIT
           hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$OUT" >/dev/null
           APP="$(ls -d "$MNT"/*.app | head -n1)"
           lipo -archs "$APP/Contents/MacOS/ipatool"
           lipo -archs "$APP/Contents/MacOS/ipatool" | grep -q arm64
           lipo -archs "$APP/Contents/MacOS/ipatool" | grep -q x86_64
-          hdiutil detach "$MNT" >/dev/null
-          shasum -a 256 "$OUT"
+          SHA="$(shasum -a 256 "$OUT" | awk '{print $1}')"
+          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
           echo "path=$OUT" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -80,35 +108,44 @@ jobs:
           name: macos-dmg
           path: ${{ steps.dmg.outputs.path }}
 
-      - name: Publish verified macOS release
-        if: github.event_name == 'push'
+  publish-macos:
+    needs: [macos]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: macos-dmg
+          path: dist
+
+      - name: Verify artifact digest and publish macOS release
         env:
           GH_TOKEN: ${{ github.token }}
-          DMG: ${{ steps.dmg.outputs.path }}
+          VERSION: ${{ needs.macos.outputs.version }}
+          EXPECTED_SHA: ${{ needs.macos.outputs.sha256 }}
         run: |
           set -euo pipefail
-          tag="v$(node -p "require('./src-tauri/tauri.conf.json').version")"
-          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$tag" ]]; then
-            echo "Tag and application version differ" >&2
-            exit 1
-          fi
-          if gh release view "$tag" --json isDraft > "$RUNNER_TEMP/release.json"; then
+          tag="v${VERSION}"
+          DMG="dist/Vernut-prilozheniya_${VERSION}_macOS_universal.dmg"
+          echo "${EXPECTED_SHA}  ${DMG}" | shasum -a 256 -c -
+          status=0
+          gh release view "$tag" --json isDraft > "$RUNNER_TEMP/release.json" 2> "$RUNNER_TEMP/release.err" || status=$?
+          if [[ "$status" -eq 0 ]]; then
             if jq -e '.isDraft == false' "$RUNNER_TEMP/release.json" >/dev/null; then
-              echo "$tag already published"
+              echo "$tag already published — refusing to overwrite assets"
               exit 0
             fi
-          fi
-          if git ls-remote --exit-code origin "refs/tags/$tag" >/dev/null; then
-            git fetch --no-tags origin "refs/tags/$tag"
-            test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
-          else
-            status=$?
-            [[ "$status" == 2 ]] || exit "$status"
-            git tag "$tag" "$GITHUB_SHA"
-            git push origin "refs/tags/$tag"
-          fi
-          if ! gh release view "$tag" >/dev/null 2>&1; then
+          elif grep -qi "release not found\|Not Found\|404" "$RUNNER_TEMP/release.err"; then
             gh release create "$tag" --verify-tag --draft --title "$tag" --generate-notes
+          else
+            cat "$RUNNER_TEMP/release.err" >&2
+            exit "$status"
           fi
           gh release upload "$tag" "$DMG" --clobber
           gh release edit "$tag" --draft=false
@@ -116,14 +153,20 @@ jobs:
   # Windows build is a compile/bundle check only until majd/ipatool#637 is fixed; never released
   windows:
     runs-on: windows-latest
-    continue-on-error: true
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "22"
+          node-version: "22.22.2"
           cache: npm
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
 
@@ -141,8 +184,9 @@ jobs:
       - name: Tests
         run: |
           npm test
+          python3 -m unittest discover -s scripts -p 'test_*.py'
           cd src-tauri
-          cargo test
+          cargo test --locked
 
       - name: Build msi
         run: npm run tauri build -- --bundles msi

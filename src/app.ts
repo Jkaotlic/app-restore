@@ -26,6 +26,8 @@ export interface Job {
 export interface State {
   screen: Screen;
   account: Account | null;
+  /** Монотонное поколение входа: mounted-экраны и async-ответы старого аккаунта недействительны. */
+  account_generation: number;
   /** Шаг iPhone пройден с телефоном («Дальше»); false — «Продолжить без iPhone». */
   withPhone: boolean;
   /** Галочки «Выбора» при уходе на шаг iPhone («Назад»); null — начать заново. */
@@ -79,6 +81,7 @@ export function sessionChecked(): void {
 export const state: State = {
   screen: "warning",
   account: null,
+  account_generation: 0,
   withPhone: false,
   choice: null,
   jobs: new Map(),
@@ -103,6 +106,37 @@ export const state: State = {
   paused: false,
   history: null,
 };
+
+/** Аккаунт сменился: удалённые Rust задания, галочки, ответы про телефон и итог прошлого запуска не годятся. */
+export function resetForAccount(dropped: number[]): void {
+  // Positive IDs are account-scoped even after Failed/Installed, when Rust no longer reports them
+  // as dropped. Negative IDs are independent installs from «Все копии» and survive the switch.
+  for (const id of [...state.jobs.keys()]) {
+    if (id > 0) state.jobs.delete(id);
+  }
+  for (const id of dropped) state.jobs.delete(id);
+  state.choice = null;
+  state.versions = new Map();
+  state.accountMatch = null;
+  state.sameAppleId = null;
+  state.run = null;
+}
+
+const accountId = (account: Account | null): string | null => account?.email.trim().toLowerCase() ?? null;
+
+/** Единственный путь входа/выхода/смены Apple ID. Событие mounted-экрану идёт после смены поколения. */
+export function setAccount(account: Account | null, dropped: number[] = []): void {
+  const changed = accountId(state.account) !== accountId(account);
+  if (changed) {
+    state.account_generation++;
+    resetForAccount(dropped);
+  } else {
+    for (const id of dropped) state.jobs.delete(id);
+  }
+  state.account = account;
+  refreshSidebar();
+  currentScreen()?.onAccount?.();
+}
 
 /** Что экран хочет знать о событиях, пока он на виду. */
 export interface Mounted {
@@ -130,6 +164,16 @@ export interface Mounted {
 type ScreenFn = () => Mounted;
 const screens = new Map<Screen, ScreenFn>();
 let current: Mounted | null = null;
+let navigationGeneration = 0;
+
+/** Токен текущего mount; любой `go`, включая remount того же экрана, делает его старым. */
+export interface NavigationToken {
+  readonly generation: number;
+}
+
+export function navigationToken(): NavigationToken {
+  return { generation: navigationGeneration };
+}
 
 export function register(name: Screen, fn: ScreenFn): void {
   screens.set(name, fn);
@@ -248,7 +292,14 @@ export async function startScreen(): Promise<Screen> {
   }
 }
 
+export function go_if_current(token: NavigationToken, screen: Screen): boolean {
+  if (token.generation !== navigationGeneration) return false;
+  go(screen);
+  return true;
+}
+
 export function go(screen: Screen): void {
+  navigationGeneration++;
   current?.leave?.();
   state.screen = screen;
   const fn = screens.get(screen);

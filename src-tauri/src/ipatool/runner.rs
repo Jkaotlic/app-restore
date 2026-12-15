@@ -1,4 +1,3 @@
-
 //! Запуск ipatool: боевой `SidecarRunner` и тестовый `FakeRunner`.
 use async_trait::async_trait;
 use std::fmt;
@@ -26,7 +25,8 @@ impl fmt::Debug for Args {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let login = self.0.len() >= 2 && self.0[0] == "auth" && self.0[1] == "login";
         let secret = |flag: &str| {
-            flag == "--keychain-passphrase" || (login && matches!(flag, "-p" | "--password" | "--auth-code"))
+            flag == "--keychain-passphrase"
+                || (login && matches!(flag, "-p" | "--password" | "--auth-code"))
         };
         let mut masked: Vec<String> = Vec::with_capacity(self.0.len());
         let mut hide_next = false;
@@ -73,7 +73,11 @@ impl<R: tauri::Runtime> IpaRunner for SidecarRunner<R> {
     async fn run(&self, args: &[String]) -> RunResult {
         use tauri_plugin_shell::ShellExt;
         use tauri_plugin_shell::process::CommandEvent;
-        let fail = |what: String| RunResult { stdout: String::new(), exit_code: -1, stderr: what };
+        let fail = |what: String| RunResult {
+            stdout: String::new(),
+            exit_code: -1,
+            stderr: what,
+        };
         let cmd = match self.app.shell().sidecar("ipatool") {
             Ok(c) => c,
             Err(e) => return fail(format!("не удалось подготовить ipatool: {e}")),
@@ -82,7 +86,12 @@ impl<R: tauri::Runtime> IpaRunner for SidecarRunner<R> {
         // Account snapshots and cookie recovery use ~/.ipatool. ipatool 2.8
         // otherwise migrates it when it inherits absolute XDG state/data paths.
         // Limit this override to our child; leave the user's environment alone.
-        let (mut rx, child) = match cmd.env("XDG_STATE_HOME", "").env("XDG_DATA_HOME", "").args(args).spawn() {
+        let (mut rx, child) = match cmd
+            .env("XDG_STATE_HOME", "")
+            .env("XDG_DATA_HOME", "")
+            .args(args)
+            .spawn()
+        {
             Ok(x) => x,
             Err(e) => return fail(format!("не удалось запустить ipatool: {e}")),
         };
@@ -159,7 +168,12 @@ mod fake {
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight.fetch_max(now, Ordering::SeqCst);
             self.calls.lock().unwrap().push(args.to_vec());
-            let res = self.responses.lock().unwrap().pop_front().expect("FakeRunner: ответы кончились");
+            let res = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("FakeRunner: ответы кончились");
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
@@ -179,8 +193,20 @@ mod tests {
 
     #[test]
     fn debug_masks_password() {
-        let d = dbg(&["auth", "login", "-e", "user@example.com", "-p", "hunter2", "--auth-code", "654321",
-            "--keychain-passphrase", "k3y", "--format", "json"]);
+        let d = dbg(&[
+            "auth",
+            "login",
+            "-e",
+            "user@example.com",
+            "-p",
+            "hunter2",
+            "--auth-code",
+            "654321",
+            "--keychain-passphrase",
+            "k3y",
+            "--format",
+            "json",
+        ]);
         for s in ["hunter2", "654321", "k3y"] {
             assert!(!d.contains(s), "{d}");
         }
@@ -189,8 +215,16 @@ mod tests {
 
     #[test]
     fn debug_masks_long_and_equals_forms() {
-        let d = dbg(&["auth", "login", "--password", "p1", "--password=p2", "-p=p3", "--auth-code=111111",
-            "--keychain-passphrase=k4"]);
+        let d = dbg(&[
+            "auth",
+            "login",
+            "--password",
+            "p1",
+            "--password=p2",
+            "-p=p3",
+            "--auth-code=111111",
+            "--keychain-passphrase=k4",
+        ]);
         for s in ["p1", "p2", "p3", "111111", "k4"] {
             assert!(!d.contains(s), "{d}");
         }

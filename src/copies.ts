@@ -148,8 +148,8 @@ export function offersSkipSave(e: UiError | null): boolean {
   return !!e && (e.code === "save_session_failed" || e.code === "keychain_waiting");
 }
 
-/** Что значит «без сохранения» — честно: пароль не хранится, прежний вход потом заново. */
+/** Что значит «без сохранения» — честно: снимок не записан, прежний вход потом заново. */
 export function skipSaveNote(previous: string | null): string {
   const who = previous ?? "прежнего Apple ID";
-  return `Можно продолжить без сохранения: для ${who} потом снова понадобятся пароль и код. Пароли программа не хранит.`;
+  return `Можно продолжить без сохранения: для ${who} потом снова понадобятся пароль и код. Без снимка в Связке ключей вход не сохранится.`;
 }

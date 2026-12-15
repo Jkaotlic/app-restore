@@ -1,9 +1,9 @@
 //! Чистая часть команд: что отдать интерфейсу и какое действие выбрать. Без Tauri, проверяется тестами.
 use crate::catalog::{AppRow, InstallState, RowSource, Rows, SavedIpa, apply_versions};
 use crate::device::{AccountMatch, InstalledApp, PhoneInfo, mask_email, pick_default};
-use crate::ipatool::output::OwnedApp;
 use crate::errors::AppError;
 use crate::history::Found;
+use crate::ipatool::output::OwnedApp;
 use crate::queue::JobState;
 use crate::removed_catalog::RemovedApp;
 use serde::Serialize;
@@ -36,8 +36,12 @@ fn code(e: &AppError) -> &'static str {
         AppError::AccountActionRequired { .. } => "account_action_required",
         AppError::NotLoggedIn => "not_logged_in",
         AppError::AccountDisabled => "account_disabled",
-        AppError::DeviceNotFound { drivers_missing: true } => "drivers_missing",
-        AppError::DeviceNotFound { drivers_missing: false } => "device_not_found",
+        AppError::DeviceNotFound {
+            drivers_missing: true,
+        } => "drivers_missing",
+        AppError::DeviceNotFound {
+            drivers_missing: false,
+        } => "device_not_found",
         AppError::DeviceNotTrusted => "device_not_trusted",
         AppError::DeviceLocked => "device_locked",
         AppError::DeviceRejected { .. } => "device_rejected",
@@ -59,14 +63,23 @@ fn code(e: &AppError) -> &'static str {
 /// Код `unknown` для человека и журнала: 6 знаков FNV-1a от подробности. Один и тот же сбой
 /// даёт один код, по нему строка находится в журнале.
 pub fn error_ref(e: &AppError) -> Option<String> {
-    let AppError::Unknown { detail } = e else { return None };
-    let h = detail.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    let AppError::Unknown { detail } = e else {
+        return None;
+    };
+    let h = detail.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x100000001b3)
+    });
     Some(format!("{:06X}", h & 0xFF_FFFF))
 }
 
 impl From<AppError> for UiError {
     fn from(e: AppError) -> Self {
-        Self { code: code(&e).into(), text: e.user_text(), retryable: e.retryable(), ref_code: error_ref(&e) }
+        Self {
+            code: code(&e).into(),
+            text: e.user_text(),
+            retryable: e.retryable(),
+            ref_code: error_ref(&e),
+        }
     }
 }
 
@@ -112,11 +125,20 @@ pub struct RowDto {
     /// Минимальная iOS того, что поставим (последняя версия, `minimumOsVersion` из Lookup);
     /// `null` — неизвестно (в том числе у записей каталога, которые ставятся из копии).
     pub min_ios: Option<String>,
+    /// Разработчик/продавец (из каталога или App Store).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seller: Option<String>,
+    /// Дата покупки вида `YYYY-MM-DD` (из истории покупок).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purchased_at: Option<String>,
+    /// Замаскированный выпуск под другим названием.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disguised: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RowsDto {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history_rows: Vec<RowDto>,
     pub purchase_ids: Option<Vec<i64>>,
     pub rows: Vec<RowDto>,
@@ -129,12 +151,19 @@ pub struct RowsDto {
 
 pub fn row_dto(r: AppRow) -> RowDto {
     RowDto {
-        size_bytes: r.saved_copy.as_deref().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()),
+        size_bytes: r
+            .saved_copy
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len()),
         aliases: r.aliases,
         category: r.category,
         other_account: false,
         purchaser_masked: None,
         min_ios: None,
+        seller: r.seller,
+        purchased_at: None,
+        disguised: r.disguised,
         ipad_only: r.ipad_only,
         installed_version: r.installed_version,
         available_version: r.available_version,
@@ -157,7 +186,14 @@ pub fn row_dto(r: AppRow) -> RowDto {
 }
 
 pub fn rows_dto(r: Rows) -> RowsDto {
-    RowsDto { history_rows: vec![], rows: r.rows.into_iter().map(row_dto).collect(), ru_check_failed: r.ru_check_failed, purchases_error: None, purchase_ids: None, source_udid: None }
+    RowsDto {
+        history_rows: vec![],
+        purchase_ids: None,
+        rows: r.rows.into_iter().map(row_dto).collect(),
+        ru_check_failed: r.ru_check_failed,
+        purchases_error: None,
+        source_udid: None,
+    }
 }
 
 /// Приложение на телефоне для интерфейса: {bundle_id, name, version, item_id}.
@@ -193,9 +229,16 @@ pub struct RowCtx<'a> {
 fn with_sizes(mut rows: Vec<RowDto>, ctx: &RowCtx) -> Vec<RowDto> {
     for r in &mut rows {
         let store = ctx.sizes.get(&r.track_id).copied();
-        r.size_bytes = if r.source == "removed" { r.size_bytes.or(store) } else { store.or(r.size_bytes) };
+        r.size_bytes = if r.source == "removed" {
+            r.size_bytes.or(store)
+        } else {
+            store.or(r.size_bytes)
+        };
         if !(r.source == "removed" && r.has_saved_copy) {
-            r.min_ios = r.min_ios.take().or_else(|| ctx.min_os.get(&r.track_id).cloned());
+            r.min_ios = r
+                .min_ios
+                .take()
+                .or_else(|| ctx.min_os.get(&r.track_id).cloned());
         }
     }
     rows
@@ -258,9 +301,15 @@ impl MetaGate {
 
 /// iOS телефона-цели для «Найти подходящую»: только iPhone.
 pub fn target_ios(phones: &[PhoneInfo], target: Option<&str>) -> Result<String, AppError> {
-    let p = target.and_then(|t| phones.iter().find(|d| d.udid == t)).ok_or(AppError::DeviceNotFound { drivers_missing: false })?;
+    let p = target
+        .and_then(|t| phones.iter().find(|d| d.udid == t))
+        .ok_or(AppError::DeviceNotFound {
+            drivers_missing: false,
+        })?;
     if p.device_class != "iPhone" {
-        return Err(AppError::DeviceRejected { reason: "Подходящую версию ищем только для iPhone".into() });
+        return Err(AppError::DeviceRejected {
+            reason: "Подходящую версию ищем только для iPhone".into(),
+        });
     }
     Ok(p.ios_version.clone())
 }
@@ -278,9 +327,14 @@ pub struct VersionDto {
 
 /// Метаданные версии: нечитаемые (`VersionMetaBroken`) — версия без сведений (и с датой, если
 /// она нашлась в ошибке), а не ошибка списка. Прочие ошибки — как есть.
-pub fn meta_or_blank(r: Result<crate::ios_compat::VersionMeta, AppError>) -> Result<crate::ios_compat::VersionMeta, AppError> {
+pub fn meta_or_blank(
+    r: Result<crate::ios_compat::VersionMeta, AppError>,
+) -> Result<crate::ios_compat::VersionMeta, AppError> {
     match r {
-        Err(AppError::VersionMetaBroken { released }) => Ok(crate::ios_compat::VersionMeta { display: String::new(), released }),
+        Err(AppError::VersionMetaBroken { released }) => Ok(crate::ios_compat::VersionMeta {
+            display: String::new(),
+            released,
+        }),
         other => other,
     }
 }
@@ -288,8 +342,12 @@ pub fn meta_or_blank(r: Result<crate::ios_compat::VersionMeta, AppError>) -> Res
 pub fn version_dto(id: &str, meta: Option<&crate::ios_compat::VersionMeta>) -> VersionDto {
     VersionDto {
         id: id.to_string(),
-        display: meta.map(|m| m.display.clone()).filter(|d| !d.trim().is_empty()),
-        released: meta.and_then(|m| m.released.as_deref()).map(|d| d.get(..10).unwrap_or(d).to_string()),
+        display: meta
+            .map(|m| m.display.clone())
+            .filter(|d| !d.trim().is_empty()),
+        released: meta
+            .and_then(|m| m.released.as_deref())
+            .map(|d| d.get(..10).unwrap_or(d).to_string()),
         checked: meta.is_some(),
     }
 }
@@ -333,10 +391,22 @@ pub fn catalog_rows(ctx: &RowCtx) -> RowsDto {
             // самая свежая копия этого trackId, как в `build_rows`
             let path = crate::catalog::find_saved(ctx.saved, id, "")?;
             let s = ctx.saved.iter().find(|s| s.path == path)?;
-            Some(OwnedApp { id, bundle_id: s.bundle_id.clone(), name: s.name.clone().unwrap_or_else(|| s.bundle_id.clone()), version: s.version.clone(), platforms: vec![] })
+            Some(OwnedApp {
+                id,
+                bundle_id: s.bundle_id.clone(),
+                name: s.name.clone().unwrap_or_else(|| s.bundle_id.clone()),
+                version: s.version.clone(),
+                platforms: vec![],
+            })
         })
         .collect();
-    let mut rows = crate::catalog::build_rows(ctx.catalog, ctx.owned, copies, Some(&HashSet::new()), ctx.saved);
+    let mut rows = crate::catalog::build_rows(
+        ctx.catalog,
+        ctx.owned,
+        copies,
+        Some(&HashSet::new()),
+        ctx.saved,
+    );
     apply_versions(&mut rows.rows, ctx.installed, ctx.latest, ctx.saved);
     let rows = rows
         .rows
@@ -350,13 +420,24 @@ pub fn catalog_rows(ctx: &RowCtx) -> RowsDto {
             d
         })
         .collect();
-    RowsDto { history_rows: vec![], rows: with_sizes(with_unknown(rows, ctx), ctx), ru_check_failed: false, purchases_error: None, purchase_ids: None, source_udid: None }
+    RowsDto {
+        history_rows: vec![],
+        purchase_ids: None,
+        rows: with_sizes(with_unknown(rows, ctx), ctx),
+        ru_check_failed: false,
+        purchases_error: None,
+        source_udid: None,
+    }
 }
 
 /// Дописывает строки копий неизвестного Apple ID: только с trackId, которого нет ни в строках,
 /// ни среди своих копий. Источник `saved`, не отмечаются сами.
 fn with_unknown(mut rows: Vec<RowDto>, ctx: &RowCtx) -> Vec<RowDto> {
-    let mut taken: HashSet<i64> = rows.iter().map(|r| r.track_id).chain(ctx.saved.iter().filter_map(|s| s.track_id)).collect();
+    let mut taken: HashSet<i64> = rows
+        .iter()
+        .map(|r| r.track_id)
+        .chain(ctx.saved.iter().filter_map(|s| s.track_id))
+        .collect();
     let copies: Vec<OwnedApp> = ctx
         .unknown
         .iter()
@@ -365,13 +446,20 @@ fn with_unknown(mut rows: Vec<RowDto>, ctx: &RowCtx) -> Vec<RowDto> {
         .filter_map(|id| {
             let path = crate::catalog::find_saved(ctx.unknown, id, "")?;
             let s = ctx.unknown.iter().find(|s| s.path == path)?;
-            Some(OwnedApp { id, bundle_id: s.bundle_id.clone(), name: s.name.clone().unwrap_or_else(|| s.bundle_id.clone()), version: s.version.clone(), platforms: vec![] })
+            Some(OwnedApp {
+                id,
+                bundle_id: s.bundle_id.clone(),
+                name: s.name.clone().unwrap_or_else(|| s.bundle_id.clone()),
+                version: s.version.clone(),
+                platforms: vec![],
+            })
         })
         .collect();
     if copies.is_empty() {
         return rows;
     }
-    let mut built = crate::catalog::build_rows(&[], ctx.owned, copies, Some(&HashSet::new()), ctx.unknown);
+    let mut built =
+        crate::catalog::build_rows(&[], ctx.owned, copies, Some(&HashSet::new()), ctx.unknown);
     apply_versions(&mut built.rows, ctx.installed, ctx.latest, ctx.unknown);
     rows.extend(built.rows.into_iter().map(|r| {
         let mut d = row_dto(r);
@@ -383,14 +471,22 @@ fn with_unknown(mut rows: Vec<RowDto>, ctx: &RowCtx) -> Vec<RowDto> {
 
 /// Список, когда `all_purchases` упал: то же, что `catalog_rows`, и ошибка для баннера.
 pub fn rows_without_purchases(ctx: &RowCtx, error: AppError) -> RowsDto {
-    RowsDto { purchases_error: Some(error.into()), ..catalog_rows(ctx) }
+    RowsDto {
+        purchases_error: Some(error.into()),
+        ..catalog_rows(ctx)
+    }
 }
 
 /// Полный список после загрузки покупок. Если Lookup ответил, в конце — группа «С этого iPhone»
 /// (`phone_rows`); `present_ru` должен покрывать и `phone_candidates`.
-pub fn purchase_rows(ctx: &RowCtx, purchases: Vec<OwnedApp>, present_ru: Option<&HashSet<i64>>) -> RowsDto {
+pub fn purchase_rows(
+    ctx: &RowCtx,
+    purchases: Vec<OwnedApp>,
+    present_ru: Option<&HashSet<i64>>,
+) -> RowsDto {
     let purchase_ids = Some(purchases.iter().map(|app| app.id).collect());
-    let mut rows = crate::catalog::build_rows(ctx.catalog, ctx.owned, purchases, present_ru, ctx.saved);
+    let mut rows =
+        crate::catalog::build_rows(ctx.catalog, ctx.owned, purchases, present_ru, ctx.saved);
     apply_versions(&mut rows.rows, ctx.installed, ctx.latest, ctx.saved);
     let d = rows_dto(rows);
     let mut list = with_unknown(d.rows, ctx);
@@ -398,14 +494,23 @@ pub fn purchase_rows(ctx: &RowCtx, purchases: Vec<OwnedApp>, present_ru: Option<
         let taken: HashSet<i64> = list.iter().map(|r| r.track_id).collect();
         list.extend(phone_rows(ctx, &taken, present));
     }
-    RowsDto { purchase_ids, rows: with_sizes(list, ctx), source_udid: present_ru.and(ctx.source_udid.map(String::from)), ..d }
+    RowsDto {
+        purchase_ids,
+        rows: with_sizes(list, ctx),
+        source_udid: present_ru.and(ctx.source_udid.map(String::from)),
+        ..d
+    }
 }
 
 /// Кандидаты в «С этого iPhone»: установленные приложения с App Store id, которых нет в `taken`
 /// (каталог и покупки). Порядок телефона, без повторов. Их проверяют в магазине RU вместе с покупками.
 pub fn phone_candidates(installed: &[InstalledApp], taken: &HashSet<i64>) -> Vec<i64> {
     let mut seen = HashSet::new();
-    installed.iter().filter_map(|a| a.item_id).filter(|id| !taken.contains(id) && seen.insert(*id)).collect()
+    installed
+        .iter()
+        .filter_map(|a| a.item_id)
+        .filter(|id| !taken.contains(id) && seen.insert(*id))
+        .collect()
 }
 
 /// Группа «С этого iPhone»: кандидаты, которых нет в магазине RU (`present_ru`), по имени.
@@ -413,11 +518,18 @@ pub fn phone_candidates(installed: &[InstalledApp], taken: &HashSet<i64>) -> Vec
 /// Иначе права проверяет `check_owned`, а ставится она скачиванием по trackId, как каталог.
 /// Сами не отмечаются: приложение уже стоит.
 pub fn phone_rows(ctx: &RowCtx, taken: &HashSet<i64>, present_ru: &HashSet<i64>) -> Vec<RowDto> {
-    let Some(installed) = ctx.source else { return vec![] };
+    let Some(installed) = ctx.source else {
+        return vec![];
+    };
     let mut rows: Vec<RowDto> = phone_candidates(installed, taken)
         .into_iter()
         .filter(|id| !present_ru.contains(id))
-        .filter_map(|id| installed.iter().find(|a| a.item_id == Some(id)).map(|a| phone_row(id, a, ctx)))
+        .filter_map(|id| {
+            installed
+                .iter()
+                .find(|a| a.item_id == Some(id))
+                .map(|a| phone_row(id, a, ctx))
+        })
         .collect();
     rows.sort_by_cached_key(|r| r.name.to_lowercase());
     rows
@@ -425,7 +537,10 @@ pub fn phone_rows(ctx: &RowCtx, taken: &HashSet<i64>, present_ru: &HashSet<i64>)
 
 /// Группа «С этого iPhone» для выбранного источника (`set_source_phone`): `phone_rows` с размерами.
 pub fn source_rows(ctx: &RowCtx, taken: &HashSet<i64>, present_ru: &HashSet<i64>) -> SourceRowsDto {
-    SourceRowsDto { source_udid: ctx.source_udid.map(String::from), rows: with_sizes(phone_rows(ctx, taken, present_ru), ctx) }
+    SourceRowsDto {
+        source_udid: ctx.source_udid.map(String::from),
+        rows: with_sizes(phone_rows(ctx, taken, present_ru), ctx),
+    }
 }
 
 /// Итог `set_source_phone`: строки группы и источник, по которому они построены. Интерфейс
@@ -438,7 +553,11 @@ pub struct SourceRowsDto {
 
 /// Один прочитанный список телефона обновляет и кэш цели (`installed`), если это она: группа и
 /// «на iPhone» тогда из одного чтения. Другой телефон и «без телефона» цель не трогают.
-pub fn refresh_target(cache: &mut Option<(String, Vec<InstalledApp>)>, udid: &str, apps: &[InstalledApp]) {
+pub fn refresh_target(
+    cache: &mut Option<(String, Vec<InstalledApp>)>,
+    udid: &str,
+    apps: &[InstalledApp],
+) {
     if let Some((u, list)) = cache
         && u == udid
     {
@@ -448,7 +567,9 @@ pub fn refresh_target(cache: &mut Option<(String, Vec<InstalledApp>)>, udid: &st
 
 /// Версия приложения строки «С этого iPhone» на цели установки; `None` — не стоит или цели нет.
 fn target_version(ctx: &RowCtx, track_id: i64, bundle_id: &str) -> Option<String> {
-    ctx.installed.and_then(|l| crate::catalog::find_installed(l, track_id, bundle_id)).map(|a| a.version.clone())
+    ctx.installed
+        .and_then(|l| crate::catalog::find_installed(l, track_id, bundle_id))
+        .map(|a| a.version.clone())
 }
 
 /// Покупатель приложения с телефона — не Apple ID программы: его маска. Сравнение без регистра и
@@ -464,7 +585,11 @@ fn phone_row(track_id: i64, a: &InstalledApp, ctx: &RowCtx) -> RowDto {
     let other_account = purchaser_masked.is_some();
     let available_version = ctx.latest.get(&track_id).cloned();
     let installed_version = target_version(ctx, track_id, &a.bundle_id);
-    let name = if a.name.trim().is_empty() { a.bundle_id.clone() } else { a.name.clone() };
+    let name = if a.name.trim().is_empty() {
+        a.bundle_id.clone()
+    } else {
+        a.name.clone()
+    };
     RowDto {
         track_id,
         has_saved_copy: crate::catalog::find_saved(ctx.saved, track_id, &a.bundle_id).is_some(),
@@ -476,7 +601,10 @@ fn phone_row(track_id: i64, a: &InstalledApp, ctx: &RowCtx) -> RowDto {
         source: "phone",
         letter: None,
         color: None,
-        install_state: crate::catalog::install_state(installed_version.as_deref(), available_version.as_deref()),
+        install_state: crate::catalog::install_state(
+            installed_version.as_deref(),
+            available_version.as_deref(),
+        ),
         installed_version,
         available_version,
         ipad_only: false,
@@ -487,51 +615,99 @@ fn phone_row(track_id: i64, a: &InstalledApp, ctx: &RowCtx) -> RowDto {
         other_account,
         purchaser_masked,
         min_ios: None,
+        seller: None,
+        purchased_at: None,
+        disguised: false,
     }
 }
 
 /// Строка каталога с версиями и состоянием по `ctx`.
 fn catalog_row(track_id: i64, ctx: &RowCtx) -> Option<AppRow> {
     let r = ctx.catalog.iter().find(|r| r.track_id == track_id)?;
-    let mut rows = crate::catalog::build_rows(std::slice::from_ref(r), ctx.owned, vec![], Some(&HashSet::new()), ctx.saved);
+    let mut rows = crate::catalog::build_rows(
+        std::slice::from_ref(r),
+        ctx.owned,
+        vec![],
+        Some(&HashSet::new()),
+        ctx.saved,
+    );
     apply_versions(&mut rows.rows, ctx.installed, ctx.latest, ctx.saved);
     rows.rows.into_iter().next()
 }
 
-/// Строка «Из истории покупок»: права проверит `check_owned`, сама не отмечается.
-pub fn history_row(f: &Found, ctx: &RowCtx) -> RowDto {
+/// Строка «Из истории покупок»: сразу готова к выбору, если не отклонена явно (`Some(false)`).
+/// По каталогу подтягивает бренд-алиасы, продавца, категорию и иконку; по `present_ru` — удалено ли из РФ.
+pub fn history_row(f: &Found, ctx: &RowCtx, present_ru: Option<&HashSet<i64>>) -> RowDto {
     let track_id = f.id;
+    let cat = ctx.catalog.iter().find(|c| c.track_id == track_id);
+    let name = f
+        .name
+        .clone()
+        .or_else(|| cat.map(|c| c.name.clone()))
+        .unwrap_or_else(|| format!("Приложение {track_id}"));
+    let mut aliases = Vec::new();
+    if let Some(c) = cat {
+        for a in &c.aliases {
+            if a != &name && !aliases.contains(a) {
+                aliases.push(a.clone());
+            }
+        }
+        if c.name != name && !aliases.contains(&c.name) {
+            aliases.push(c.name.clone());
+        }
+    }
     let available_version = ctx.latest.get(&track_id).cloned();
-    let installed_version = ctx.installed.and_then(|list| crate::catalog::find_installed(list, track_id, "")).map(|a| a.version.clone());
+    let installed_version = ctx
+        .installed
+        .and_then(|list| crate::catalog::find_installed(list, track_id, ""))
+        .map(|a| a.version.clone());
+    let removed_from_ru = match present_ru {
+        Some(p) => !p.contains(&track_id),
+        None => cat.is_some_and(|c| c.status.as_deref() != Some("back_in_store")),
+    };
     RowDto {
         track_id,
         has_saved_copy: crate::catalog::find_saved(ctx.saved, track_id, "").is_some(),
         bundle_id: String::new(),
-        name: f.name.clone().unwrap_or_else(|| format!("Приложение {track_id}")),
+        name,
         version: String::new(),
-        removed_from_ru: false,
-        owned: ctx.owned.get(&track_id).copied(),
+        removed_from_ru,
+        owned: Some(ctx.owned.get(&track_id).copied().unwrap_or(true)),
         source: "history",
-        letter: None,
-        color: None,
-        install_state: crate::catalog::install_state(installed_version.as_deref(), available_version.as_deref()),
+        letter: cat.map(|c| c.letter.clone()),
+        color: cat.map(|c| c.color.clone()),
+        install_state: crate::catalog::install_state(
+            installed_version.as_deref(),
+            available_version.as_deref(),
+        ),
         installed_version,
         available_version,
-        ipad_only: false,
+        ipad_only: cat.is_some_and(|c| c.ipad_only),
         unknown_account: false,
-        aliases: vec![],
-        category: None,
+        aliases,
+        category: cat.map(|c| c.category()),
         size_bytes: ctx.sizes.get(&track_id).copied(),
         other_account: false,
         purchaser_masked: None,
-        min_ios: None,
+        min_ios: ctx.min_os.get(&track_id).cloned(),
+        seller: cat.and_then(|c| c.seller.clone()),
+        purchased_at: f.date.clone(),
+        disguised: cat.is_some_and(|c| c.disguised),
     }
 }
 
 /// Строки «Из истории покупок», найденные этим Apple ID в прошлые заходы (`history_store`):
 /// отдельный источник для поиска даже при пересечении с каталогом и покупками.
-pub fn with_history(mut d: RowsDto, found: &[Found], ctx: &RowCtx) -> RowsDto {
-    d.history_rows = found.iter().map(|f| history_row(f, ctx)).collect();
+pub fn with_history(
+    mut d: RowsDto,
+    found: &[Found],
+    ctx: &RowCtx,
+    present_ru: Option<&HashSet<i64>>,
+) -> RowsDto {
+    d.history_rows = found
+        .iter()
+        .map(|f| history_row(f, ctx, present_ru))
+        .collect();
     d
 }
 
@@ -542,7 +718,8 @@ pub fn link_row(track_id: i64, ctx: &RowCtx, looked_up: Option<(String, String)>
     if let Some(row) = catalog_row(track_id, ctx) {
         return row_dto(row);
     }
-    let (name, bundle_id) = looked_up.unwrap_or_else(|| (format!("Приложение {track_id}"), String::new()));
+    let (name, bundle_id) =
+        looked_up.unwrap_or_else(|| (format!("Приложение {track_id}"), String::new()));
     let available_version = ctx.latest.get(&track_id).cloned();
     let installed_version = ctx
         .installed
@@ -559,7 +736,10 @@ pub fn link_row(track_id: i64, ctx: &RowCtx, looked_up: Option<(String, String)>
         source: "link",
         letter: None,
         color: None,
-        install_state: crate::catalog::install_state(installed_version.as_deref(), available_version.as_deref()),
+        install_state: crate::catalog::install_state(
+            installed_version.as_deref(),
+            available_version.as_deref(),
+        ),
         installed_version,
         available_version,
         ipad_only: false,
@@ -570,41 +750,164 @@ pub fn link_row(track_id: i64, ctx: &RowCtx, looked_up: Option<(String, String)>
         other_account: false,
         purchaser_masked: None,
         min_ios: ctx.min_os.get(&track_id).cloned(),
+        seller: None,
+        purchased_at: None,
+        disguised: false,
     }
 }
 
 /// Как `fold` в rows.ts: без регистра, ё = е, пробелы схлопнуты.
 /// Для поиска: нижний регистр, ё → е, всё, кроме букв и цифр, — пробел, пробелы схлопнуты.
 fn norm(s: &str) -> String {
-    let s: String = s.to_lowercase().replace('ё', "е").chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    let s: String = s
+        .to_lowercase()
+        .replace('ё', "е")
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect();
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Кириллица латиницей, x = ks: «телеграм» = «telegram», «яндекс» = «yandex».
 fn translit(s: &str) -> String {
     s.chars()
-        .map(|c| match c {
-            'а' => "a", 'б' => "b", 'в' => "v", 'г' => "g", 'д' => "d", 'е' => "e", 'ж' => "zh",
-            'з' => "z", 'и' => "i", 'й' => "y", 'к' => "k", 'л' => "l", 'м' => "m", 'н' => "n",
-            'о' => "o", 'п' => "p", 'р' => "r", 'с' => "s", 'т' => "t", 'у' => "u", 'ф' => "f",
-            'х' => "h", 'ц' => "ts", 'ч' => "ch", 'ш' => "sh", 'щ' => "sch", 'ъ' | 'ь' => "",
-            'ы' => "y", 'э' => "e", 'ю' => "yu", 'я' => "ya", 'x' => "ks",
-            _ => return c.to_string(),
-        }
-        .to_string())
+        .map(|c| {
+            match c {
+                'а' => "a",
+                'б' => "b",
+                'в' => "v",
+                'г' => "g",
+                'д' => "d",
+                'е' => "e",
+                'ж' => "zh",
+                'з' => "z",
+                'и' => "i",
+                'й' => "y",
+                'к' => "k",
+                'л' => "l",
+                'м' => "m",
+                'н' => "n",
+                'о' => "o",
+                'п' => "p",
+                'р' => "r",
+                'с' => "s",
+                'т' => "t",
+                'у' => "u",
+                'ф' => "f",
+                'х' => "h",
+                'ц' => "ts",
+                'ч' => "ch",
+                'ш' => "sh",
+                'щ' => "sch",
+                'ъ' | 'ь' => "",
+                'ы' => "y",
+                'э' => "e",
+                'ю' => "yu",
+                'я' => "ya",
+                'x' => "ks",
+                _ => return c.to_string(),
+            }
+            .to_string()
+        })
         .collect()
 }
 
 /// Каждое слово запроса есть в строке: из 3+ символов — где угодно, короче — с начала слова.
 fn has_words(hay: &str, query: &str) -> bool {
-    query.split(' ').all(|w| if w.chars().count() >= 3 { hay.contains(w) } else { hay.split(' ').any(|h| h.starts_with(w)) })
+    query.split(' ').all(|w| {
+        if w.chars().count() >= 3 {
+            hay.contains(w)
+        } else {
+            hay.split(' ').any(|h| h.starts_with(w))
+        }
+    })
 }
 
-/// Совпадение по словам: как есть или транслитом. Правило то же, что `matchesQuery` в
-/// `src/rows.ts` (спека 2026-11-05-search-by-words). Пустой запрос совпадает со всем.
+/// Перевод ошибочной английской раскладки QWERTY → ЙЦУКЕН.
+fn switch_en_to_ru(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'q' => 'й',
+            'w' => 'ц',
+            'e' => 'у',
+            'r' => 'к',
+            't' => 'е',
+            'y' => 'н',
+            'u' => 'г',
+            'i' => 'ш',
+            'o' => 'щ',
+            'p' => 'з',
+            '[' => 'х',
+            ']' => 'ъ',
+            'a' => 'ф',
+            's' => 'ы',
+            'd' => 'в',
+            'f' => 'а',
+            'g' => 'п',
+            'h' => 'р',
+            'j' => 'о',
+            'k' => 'л',
+            'l' => 'д',
+            ';' => 'ж',
+            '\'' => 'э',
+            'z' => 'я',
+            'x' => 'ч',
+            'c' => 'с',
+            'v' => 'м',
+            'b' => 'и',
+            'n' => 'т',
+            'm' => 'ь',
+            ',' => 'б',
+            '.' => 'ю',
+            '`' => 'ё',
+            other => other,
+        })
+        .collect()
+}
+
+fn base_match(h: &str, ht: &str, q: &str) -> bool {
+    if q.is_empty() {
+        return true;
+    }
+    let qt = translit(q);
+    if has_words(h, q) || has_words(ht, &qt) {
+        return true;
+    }
+    if !q.contains(' ') && q.chars().count() >= 4 {
+        let hc = h.replace(' ', "");
+        let htc = ht.replace(' ', "");
+        if hc.contains(q) || htc.contains(&qt) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Совпадение по словам, транслиту, слитному написанию и раскладке QWERTY→ЙЦУКЕН.
+/// Правило синхронизировано с `matchesQuery` в `src/rows.ts`. Пустой запрос совпадает со всем.
 pub fn search_matches(hay: &str, query: &str) -> bool {
     let (h, q) = (norm(hay), norm(query));
-    q.is_empty() || has_words(&h, &q) || has_words(&translit(&h), &translit(&q))
+    if q.is_empty() {
+        return true;
+    }
+    let ht = translit(&h);
+    if base_match(&h, &ht, &q) {
+        return true;
+    }
+    let lower = query.to_lowercase();
+    let has_cyr = lower
+        .chars()
+        .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
+    let has_en = lower
+        .chars()
+        .any(|c| c.is_ascii_alphabetic() || matches!(c, ',' | '.' | ';' | '\'' | '[' | ']' | '`'));
+    if !has_cyr && has_en {
+        let switched = norm(&switch_en_to_ru(&lower));
+        if !switched.is_empty() && base_match(&h, &ht, &switched) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Search API нечёткий («сбер» → Госуслуги, Telegram…): оставляем только то, где слова запроса
@@ -613,7 +916,10 @@ pub fn relevant(found: Vec<crate::lookup::StoreApp>, term: &str) -> Vec<crate::l
     if norm(term).is_empty() {
         return vec![];
     }
-    found.into_iter().filter(|a| search_matches(&format!("{} {}", a.name, a.seller), term)).collect()
+    found
+        .into_iter()
+        .filter(|a| search_matches(&format!("{} {}", a.name, a.seller), term))
+        .collect()
 }
 
 /// Что уже есть на «Выборе» и в группу «В App Store» не идёт: каталог, копии, строки после
@@ -621,24 +927,38 @@ pub fn relevant(found: Vec<crate::lookup::StoreApp>, term: &str) -> Vec<crate::l
 pub fn store_taken(ctx: &RowCtx, screen: Option<&HashSet<i64>>) -> HashSet<i64> {
     let mut out: HashSet<i64> = ctx.catalog.iter().map(|r| r.track_id).collect();
     out.extend(ctx.saved.iter().filter_map(|s| s.track_id));
-    out.extend(ctx.source.unwrap_or_default().iter().filter_map(|a| a.item_id));
+    out.extend(
+        ctx.source
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|a| a.item_id),
+    );
     out.extend(screen.into_iter().flatten().copied());
     out
 }
 
 /// Группа «В App Store»: найденное Search API, кроме того, что уже есть (`taken`). Права — из
 /// `check_owned` (`null` — ещё не проверены); сама строка не отмечается.
-pub fn store_rows(found: Vec<crate::lookup::StoreApp>, taken: &HashSet<i64>, ctx: &RowCtx) -> Vec<RowDto> {
+pub fn store_rows(
+    found: Vec<crate::lookup::StoreApp>,
+    taken: &HashSet<i64>,
+    ctx: &RowCtx,
+) -> Vec<RowDto> {
     let mut seen = HashSet::new();
     found
         .into_iter()
         .filter(|a| !taken.contains(&a.track_id) && seen.insert(a.track_id))
         .map(|a| {
-            let available_version = ctx.latest.get(&a.track_id).cloned().or_else(|| (!a.version.is_empty()).then(|| a.version.clone()));
+            let available_version = ctx
+                .latest
+                .get(&a.track_id)
+                .cloned()
+                .or_else(|| (!a.version.is_empty()).then(|| a.version.clone()));
             let installed_version = ctx
                 .installed
                 .and_then(|l| crate::catalog::find_installed(l, a.track_id, &a.bundle_id))
                 .map(|x| x.version.clone());
+            let seller = (!a.seller.trim().is_empty()).then_some(a.seller);
             RowDto {
                 track_id: a.track_id,
                 has_saved_copy: false,
@@ -649,7 +969,10 @@ pub fn store_rows(found: Vec<crate::lookup::StoreApp>, taken: &HashSet<i64>, ctx
                 source: "store",
                 letter: None,
                 color: None,
-                install_state: crate::catalog::install_state(installed_version.as_deref(), available_version.as_deref()),
+                install_state: crate::catalog::install_state(
+                    installed_version.as_deref(),
+                    available_version.as_deref(),
+                ),
                 installed_version,
                 available_version,
                 ipad_only: a.ipad_only,
@@ -661,6 +984,9 @@ pub fn store_rows(found: Vec<crate::lookup::StoreApp>, taken: &HashSet<i64>, ctx
                 purchaser_masked: None,
                 min_ios: a.min_os.or_else(|| ctx.min_os.get(&a.track_id).cloned()),
                 bundle_id: a.bundle_id,
+                seller,
+                purchased_at: None,
+                disguised: false,
             }
         })
         .collect()
@@ -670,7 +996,13 @@ pub fn store_rows(found: Vec<crate::lookup::StoreApp>, taken: &HashSet<i64>, ctx
 /// прочитанных телефонов и последний ответ «В App Store». По ним выбираются устаревшие ответы
 /// кэша прав для фоновой перепроверки.
 /// `extra` — строки «Из истории покупок» и добавленные по ссылке.
-pub fn screen_ids(catalog: &[i64], taken: Option<&HashSet<i64>>, phones: &HashMap<String, Vec<InstalledApp>>, store: &[i64], extra: &HashSet<i64>) -> HashSet<i64> {
+pub fn screen_ids(
+    catalog: &[i64],
+    taken: Option<&HashSet<i64>>,
+    phones: &HashMap<String, Vec<InstalledApp>>,
+    store: &[i64],
+    extra: &HashSet<i64>,
+) -> HashSet<i64> {
     let mut out: HashSet<i64> = catalog.iter().copied().collect();
     out.extend(taken.into_iter().flatten().copied());
     out.extend(phones.values().flatten().filter_map(|a| a.item_id));
@@ -680,7 +1012,9 @@ pub fn screen_ids(catalog: &[i64], taken: Option<&HashSet<i64>>, phones: &HashMa
 }
 
 /// Ответ `latest_version` -> (права, версия). Нет прав — не ошибка.
-pub fn owned_result(r: Result<Option<String>, AppError>) -> Result<(bool, Option<String>), AppError> {
+pub fn owned_result(
+    r: Result<Option<String>, AppError>,
+) -> Result<(bool, Option<String>), AppError> {
     match r {
         Ok(v) => Ok((true, v)),
         Err(AppError::NotPurchased) => Ok((false, None)),
@@ -700,7 +1034,11 @@ pub struct OwnedEvent {
     pub install_state: InstallState,
 }
 
-pub fn owned_event(track_id: i64, r: &Result<(bool, Option<String>), AppError>, ctx: &RowCtx) -> OwnedEvent {
+pub fn owned_event(
+    track_id: i64,
+    r: &Result<(bool, Option<String>), AppError>,
+    ctx: &RowCtx,
+) -> OwnedEvent {
     let row = catalog_row(track_id, ctx);
     let (owned, error) = match r {
         Ok((o, _)) => (Some(*o), None),
@@ -709,20 +1047,52 @@ pub fn owned_event(track_id: i64, r: &Result<(bool, Option<String>), AppError>, 
     };
     // строка «С этого iPhone»: уже стоит, сама не отмечается
     if row.is_none()
-        && let Some(a) = ctx.source.and_then(|l| l.iter().find(|a| a.item_id == Some(track_id)))
+        && let Some(a) = ctx
+            .source
+            .and_then(|l| l.iter().find(|a| a.item_id == Some(track_id)))
     {
-        let available_version = ctx.latest.get(&track_id).cloned().or_else(|| r.as_ref().ok().and_then(|x| x.1.clone()));
-        let install_state = crate::catalog::install_state(target_version(ctx, track_id, &a.bundle_id).as_deref(), available_version.as_deref());
-        return OwnedEvent { track_id, owned, error, available_version, install_state };
+        let available_version = ctx
+            .latest
+            .get(&track_id)
+            .cloned()
+            .or_else(|| r.as_ref().ok().and_then(|x| x.1.clone()));
+        let install_state = crate::catalog::install_state(
+            target_version(ctx, track_id, &a.bundle_id).as_deref(),
+            available_version.as_deref(),
+        );
+        return OwnedEvent {
+            track_id,
+            owned,
+            error,
+            available_version,
+            install_state,
+        };
     }
-    let available_version = row.as_ref().and_then(|x| x.available_version.clone()).or_else(|| r.as_ref().ok().and_then(|x| x.1.clone()));
-    let install_state = row.as_ref().map_or(InstallState::NotInstalled, |x| x.install_state);
-    OwnedEvent { track_id, owned, error, available_version, install_state }
+    let available_version = row
+        .as_ref()
+        .and_then(|x| x.available_version.clone())
+        .or_else(|| r.as_ref().ok().and_then(|x| x.1.clone()));
+    let install_state = row
+        .as_ref()
+        .map_or(InstallState::NotInstalled, |x| x.install_state);
+    OwnedEvent {
+        track_id,
+        owned,
+        error,
+        available_version,
+        install_state,
+    }
 }
 
 /// Кэш «что стоит на телефоне» по udid: другой телефон — пустой список, а не чужие приложения.
-pub fn cached_installed(cache: Option<&(String, Vec<InstalledApp>)>, udid: &str) -> Vec<InstalledApp> {
-    cache.filter(|(u, _)| u == udid).map(|(_, apps)| apps.clone()).unwrap_or_default()
+pub fn cached_installed(
+    cache: Option<&(String, Vec<InstalledApp>)>,
+    udid: &str,
+) -> Vec<InstalledApp> {
+    cache
+        .filter(|(u, _)| u == udid)
+        .map(|(_, apps)| apps.clone())
+        .unwrap_or_default()
 }
 
 /// Сколько страниц по 100 у `list-purchases` при `total` покупках (минимум одна).
@@ -739,7 +1109,16 @@ pub struct PurchasesProgress {
 
 /// Ошибки, после которых проверять остальные записи бессмысленно: ответ будет тот же.
 pub fn stops_owned_check(e: &AppError) -> bool {
-    matches!(e, AppError::NotLoggedIn | AppError::AccountDisabled | AppError::AppleChangedLogin | AppError::ConnectionFailed { .. } | AppError::AppleAuthRejected { .. } | AppError::AccountActionRequired { .. })
+    matches!(
+        e,
+        AppError::NotLoggedIn
+            | AppError::AccountDisabled
+            | AppError::AppleChangedLogin
+            | AppError::ConnectionFailed { .. }
+            | AppError::AppleAuthRejected { .. }
+            | AppError::AccountActionRequired { .. }
+            | AppError::AppleUnavailable { .. }
+    )
 }
 
 /// Состояние задания для интерфейса. `kind`: queued, downloading, saved, installing, installed,
@@ -748,15 +1127,24 @@ pub fn stops_owned_check(e: &AppError) -> bool {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum JobDto {
     Queued,
-    Downloading { bytes: u64 },
+    Downloading {
+        bytes: u64,
+    },
     Saved,
     /// 0–100 сквозным счётом (загрузка в телефон 0–50, установка 50–100).
-    Installing { percent: u8 },
+    Installing {
+        percent: u8,
+    },
     Installed,
     /// `saved`: копия уже скачана — «Повторить» поставит её без скачивания.
-    Failed { error: UiError, saved: bool },
+    Failed {
+        error: UiError,
+        saved: bool,
+    },
     /// Apple просит подождать (429/503): повтор скачивания через `seconds`.
-    Waiting { seconds: u64 },
+    Waiting {
+        seconds: u64,
+    },
     /// «Пауза» оборвала скачивание; после «Продолжить» начнётся заново.
     Paused,
 }
@@ -768,7 +1156,10 @@ pub fn job_dto(s: &JobState) -> JobDto {
         JobState::Saved { .. } => JobDto::Saved,
         JobState::Installing { percent } => JobDto::Installing { percent: *percent },
         JobState::Installed => JobDto::Installed,
-        JobState::Failed { error, saved } => JobDto::Failed { error: error.clone().into(), saved: saved.is_some() },
+        JobState::Failed { error, saved } => JobDto::Failed {
+            error: error.clone().into(),
+            saved: saved.is_some(),
+        },
         JobState::Waiting { seconds } => JobDto::Waiting { seconds: *seconds },
         JobState::Paused => JobDto::Paused,
     }
@@ -843,17 +1234,33 @@ pub fn copy_device(phones: &[PhoneInfo], udid: &str) -> Result<String, AppError>
         .iter()
         .any(|p| p.udid == udid)
         .then(|| udid.to_string())
-        .ok_or(AppError::DeviceNotFound { drivers_missing: false })
+        .ok_or(AppError::DeviceNotFound {
+            drivers_missing: false,
+        })
 }
 
 /// Ошибки скачивания, при которых вместо свежей версии ставится сохранённая копия.
 fn copy_helps(e: &AppError) -> bool {
-    matches!(e, AppError::AppleChangedLogin | AppError::AppleUnavailable { .. } | AppError::NotLoggedIn | AppError::Timeout | AppError::DownloadStalled | AppError::ConnectionFailed { .. } | AppError::AppleAuthRejected { .. } | AppError::AccountActionRequired { .. })
+    matches!(
+        e,
+        AppError::AppleChangedLogin
+            | AppError::AppleUnavailable { .. }
+            | AppError::NotLoggedIn
+            | AppError::Timeout
+            | AppError::DownloadStalled
+            | AppError::ConnectionFailed { .. }
+            | AppError::AppleAuthRejected { .. }
+            | AppError::AccountActionRequired { .. }
+    )
 }
 
 /// Запасной путь для покупки: скачать не вышло из-за входа или серверов Apple, а копия есть.
 /// Возвращает путь и версию копии (версию показывает интерфейс).
-pub fn fallback_copy(error: &AppError, track_id: i64, saved: &[SavedIpa]) -> Option<(PathBuf, String)> {
+pub fn fallback_copy(
+    error: &AppError,
+    track_id: i64,
+    saved: &[SavedIpa],
+) -> Option<(PathBuf, String)> {
     if !copy_helps(error) {
         return None;
     }
@@ -875,10 +1282,18 @@ pub struct JobEvent {
 /// второй вызов (следующая смена телефона) не поставил их ещё раз. Задания «Только скачать»
 /// (`download_only`) остаются `Saved`: их на телефон не ставим. Задания со своим телефоном
 /// (`pinned`, «Продолжить» прошлый раз) ставятся только на него: другая цель их не берёт.
-pub fn take_waiting(jobs: &mut HashMap<i64, JobState>, download_only: &HashSet<i64>, pinned: &HashMap<i64, String>, target: Option<&str>) -> Vec<(i64, PathBuf)> {
+pub fn take_waiting(
+    jobs: &mut HashMap<i64, JobState>,
+    download_only: &HashSet<i64>,
+    pinned: &HashMap<i64, String>,
+    target: Option<&str>,
+) -> Vec<(i64, PathBuf)> {
     let mut out = vec![];
     let fits = |id: &i64| pinned.get(id).is_none_or(|u| Some(u.as_str()) == target);
-    for (id, s) in jobs.iter_mut().filter(|(id, _)| !download_only.contains(id) && fits(id)) {
+    for (id, s) in jobs
+        .iter_mut()
+        .filter(|(id, _)| !download_only.contains(id) && fits(id))
+    {
         if let JobState::Saved { path } = s {
             out.push((*id, std::mem::take(path)));
             *s = JobState::Queued;
@@ -921,7 +1336,9 @@ pub enum AccountMatchDto {
 pub fn account_match_dto(m: &AccountMatch) -> AccountMatchDto {
     match m {
         AccountMatch::Same => AccountMatchDto::Same,
-        AccountMatch::Different { phone } => AccountMatchDto::Different { phone_masked: mask_email(phone) },
+        AccountMatch::Different { phone } => AccountMatchDto::Different {
+            phone_masked: mask_email(phone),
+        },
         AccountMatch::Unknown => AccountMatchDto::Unknown,
     }
 }
@@ -936,7 +1353,9 @@ pub fn login_prefill(m: Option<&AccountMatch>) -> Option<String> {
 
 /// Опрашивать ли телефоны: во время установки lockdown не трогаем, берём прошлый список.
 pub fn should_probe(jobs: &HashMap<i64, JobState>) -> bool {
-    !jobs.values().any(|s| matches!(s, JobState::Installing { .. }))
+    !jobs
+        .values()
+        .any(|s| matches!(s, JobState::Installing { .. }))
 }
 
 /// Сколько сбоев подряд терпеть, прежде чем убрать телефон из списка.
@@ -952,16 +1371,36 @@ pub struct PollOutcome {
 
 /// Итог опроса с памятью. Явный ответ usbmuxd (в том числе пустой) верен сразу. «Доверять» —
 /// сразу: это действие человека. Прочий сбой: прошлый список держится до `POLL_TOLERANCE` подряд.
-pub fn after_poll(prev: &[PhoneInfo], failures: u32, res: Result<Vec<PhoneInfo>, AppError>) -> PollOutcome {
+pub fn after_poll(
+    prev: &[PhoneInfo],
+    failures: u32,
+    res: Result<Vec<PhoneInfo>, AppError>,
+) -> PollOutcome {
     match res {
-        Ok(phones) => PollOutcome { phones, failures: 0, error: None },
-        Err(AppError::DeviceNotTrusted) => PollOutcome { phones: vec![], failures: 0, error: Some(AppError::DeviceNotTrusted) },
+        Ok(phones) => PollOutcome {
+            phones,
+            failures: 0,
+            error: None,
+        },
+        Err(AppError::DeviceNotTrusted) => PollOutcome {
+            phones: vec![],
+            failures: 0,
+            error: Some(AppError::DeviceNotTrusted),
+        },
         Err(e) => {
             let failures = failures.saturating_add(1);
             if failures >= POLL_TOLERANCE {
-                PollOutcome { phones: vec![], failures, error: Some(e) }
+                PollOutcome {
+                    phones: vec![],
+                    failures,
+                    error: Some(e),
+                }
             } else {
-                PollOutcome { phones: prev.to_vec(), failures, error: None }
+                PollOutcome {
+                    phones: prev.to_vec(),
+                    failures,
+                    error: None,
+                }
             }
         }
     }
@@ -1049,7 +1488,12 @@ pub struct DropDto {
 }
 
 pub fn drop_dto(out: crate::dropped::Outcome, no_files: bool) -> DropDto {
-    DropDto { copies: out.copies.iter().map(copy_dto).collect(), ids: out.ids, errors: out.errors.into_iter().map(UiError::from).collect(), no_files }
+    DropDto {
+        copies: out.copies.iter().map(copy_dto).collect(),
+        ids: out.ids,
+        errors: out.errors.into_iter().map(UiError::from).collect(),
+        no_files,
+    }
 }
 
 /// Ключ задания для установки копии: отрицательное число от пути, по модулю не больше 2^53 − 1.
@@ -1065,7 +1509,13 @@ pub fn copy_job_id(path: &std::path::Path) -> i64 {
 /// «Повторить» у копии — всегда установка этого файла (скачивать нечего); идущую не повторяем.
 pub fn copy_retry(last: Option<&JobState>, path: &std::path::Path) -> RetryAction {
     match last {
-        Some(JobState::Queued | JobState::Downloading { .. } | JobState::Waiting { .. } | JobState::Paused | JobState::Installing { .. }) => RetryAction::Nothing,
+        Some(
+            JobState::Queued
+            | JobState::Downloading { .. }
+            | JobState::Waiting { .. }
+            | JobState::Paused
+            | JobState::Installing { .. },
+        ) => RetryAction::Nothing,
         _ => RetryAction::Install(path.to_path_buf()),
     }
 }
@@ -1084,19 +1534,40 @@ pub fn account_changed(before: Option<&str>, after: Option<&str>) -> bool {
 /// или `Paused` (ждёт «Продолжить»).
 /// Установки (копии, сохранённые копии каталога) ipatool не трогают и смене входа не мешают.
 pub fn downloads_running(jobs: &HashMap<i64, JobState>, downloads: &HashSet<i64>) -> bool {
-    downloads.iter().any(|id| matches!(jobs.get(id), Some(JobState::Queued | JobState::Downloading { .. } | JobState::Waiting { .. } | JobState::Paused)))
+    downloads.iter().any(|id| {
+        matches!(
+            jobs.get(id),
+            Some(
+                JobState::Queued
+                    | JobState::Downloading { .. }
+                    | JobState::Waiting { .. }
+                    | JobState::Paused
+            )
+        )
+    })
 }
 
 /// Скачивание кончилось (скачано, ошибка, дальше установка) — ключ больше не скачивание.
 pub fn track_download(downloads: &mut HashSet<i64>, id: i64, state: &JobState) {
-    if !matches!(state, JobState::Queued | JobState::Downloading { .. } | JobState::Waiting { .. } | JobState::Paused) {
+    if !matches!(
+        state,
+        JobState::Queued
+            | JobState::Downloading { .. }
+            | JobState::Waiting { .. }
+            | JobState::Paused
+    ) {
         downloads.remove(&id);
     }
 }
 
 /// Можно ли менять вход ipatool на `target`: тот же аккаунт — да; другой — только когда не идёт
 /// скачивание по аккаунту (`downloads_running`).
-pub fn switch_guard(current: Option<&str>, target: &str, jobs: &HashMap<i64, JobState>, downloads: &HashSet<i64>) -> Result<(), AppError> {
+pub fn switch_guard(
+    current: Option<&str>,
+    target: &str,
+    jobs: &HashMap<i64, JobState>,
+    downloads: &HashSet<i64>,
+) -> Result<(), AppError> {
     let same = current.is_some_and(|c| crate::accounts::same_id(c, target));
     if !same && downloads_running(jobs, downloads) {
         return Err(AppError::DownloadsRunning);
@@ -1128,29 +1599,68 @@ pub struct UseAccountDto {
 
 pub fn use_account_dto(out: crate::accounts::UseOutcome, email: &str) -> UseAccountDto {
     let prefill = (!out.restored && out.error.is_none()).then(|| email.trim().to_string());
-    UseAccountDto { restored: out.restored, account: out.account, prefill, dropped: vec![], error: None, can_skip_save: out.save_failed }
+    UseAccountDto {
+        restored: out.restored,
+        account: out.account,
+        prefill,
+        dropped: vec![],
+        error: None,
+        can_skip_save: out.save_failed,
+    }
 }
 
 /// Сколько строк «С этого iPhone» дал бы каждый телефон: кандидаты, которых нет в магазине RU.
-pub fn source_counts(lists: &[(String, Vec<InstalledApp>)], taken: &HashSet<i64>, present_ru: &HashSet<i64>) -> HashMap<String, usize> {
-    lists.iter().map(|(udid, apps)| (udid.clone(), phone_candidates(apps, taken).iter().filter(|id| !present_ru.contains(id)).count())).collect()
+pub fn source_counts(
+    lists: &[(String, Vec<InstalledApp>)],
+    taken: &HashSet<i64>,
+    present_ru: &HashSet<i64>,
+) -> HashMap<String, usize> {
+    lists
+        .iter()
+        .map(|(udid, apps)| {
+            (
+                udid.clone(),
+                phone_candidates(apps, taken)
+                    .iter()
+                    .filter(|id| !present_ru.contains(id))
+                    .count(),
+            )
+        })
+        .collect()
 }
 
 /// Телефон-источник по умолчанию из подключённых (`phones`, порядок опроса): цель, если у неё есть
 /// строки группы; иначе первый другой с ними, иначе первый другой; цели нет — первый подключённый.
-pub fn default_source(phones: &[String], target: Option<&str>, counts: &HashMap<String, usize>) -> Option<String> {
+pub fn default_source(
+    phones: &[String],
+    target: Option<&str>,
+    counts: &HashMap<String, usize>,
+) -> Option<String> {
     let has = |u: &str| counts.get(u).is_some_and(|n| *n > 0);
-    let Some(t) = target.filter(|t| phones.iter().any(|p| p == t)) else { return phones.first().cloned() };
+    let Some(t) = target.filter(|t| phones.iter().any(|p| p == t)) else {
+        return phones.first().cloned();
+    };
     if has(t) {
         return Some(t.to_string());
     }
     let others = || phones.iter().filter(|p| p.as_str() != t);
-    others().find(|p| has(p)).or_else(|| others().next()).cloned().or_else(|| Some(t.to_string()))
+    others()
+        .find(|p| has(p))
+        .or_else(|| others().next())
+        .cloned()
+        .or_else(|| Some(t.to_string()))
 }
 
 /// Выбор человека (`set_source_phone`) главнее, пока этот телефон подключён.
-pub fn resolve_source(chosen: Option<&str>, phones: &[String], default: Option<String>) -> Option<String> {
-    chosen.filter(|c| phones.iter().any(|p| p == c)).map(String::from).or(default)
+pub fn resolve_source(
+    chosen: Option<&str>,
+    phones: &[String],
+    default: Option<String>,
+) -> Option<String> {
+    chosen
+        .filter(|c| phones.iter().any(|p| p == c))
+        .map(String::from)
+        .or(default)
 }
 
 /// Начало адреса «Сообщить в каталог». Открывается только адрес, который начинается ровно с него.
@@ -1158,8 +1668,17 @@ pub const REPORT_PREFIX: &str = "https://github.com/Jkaotlic/app-restore/issues/
 
 /// Текст с телефона для issue: без управляющих символов, пробелы сжаты, не длиннее `max` символов.
 fn issue_text(s: &str, max: usize) -> String {
-    let clean: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    clean.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max).collect()
+    let clean: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    clean
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max)
+        .collect()
 }
 
 /// «Сообщить в каталог»: заполненный issue на GitHub. Только номер, имя, версия и bundle id
@@ -1176,14 +1695,21 @@ pub fn report_url(track_id: i64, name: &str, version: &str, bundle_id: &str) -> 
          - Bundle ID: {bundle_id}\n\
          - Ссылка: https://apps.apple.com/ru/app/id{track_id}\n"
     );
-    format!("{REPORT_PREFIX}title={}&body={}", crate::lookup::url_encode(&title), crate::lookup::url_encode(&body))
+    format!(
+        "{REPORT_PREFIX}title={}&body={}",
+        crate::lookup::url_encode(&title),
+        crate::lookup::url_encode(&body)
+    )
 }
 
 /// Можно ли открыть `url` для «Сообщить в каталог»: ровно наш префикс, дальше только алфавит
 /// `url_encode` и разделители параметров (`A-Z a-z 0-9 - _ . ~ % = &`): ни `#`, ни `@`, ни `\`.
 pub fn is_report_url(url: &str) -> bool {
-    url.strip_prefix(REPORT_PREFIX)
-        .is_some_and(|q| !q.is_empty() && q.chars().all(|c| c.is_ascii_alphanumeric() || "-_.~%=&".contains(c)))
+    url.strip_prefix(REPORT_PREFIX).is_some_and(|q| {
+        !q.is_empty()
+            && q.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.~%=&".contains(c))
+    })
 }
 
 /// «Открыть в App Store»: страница приложения в российском магазине. Открывает Rust, адрес
@@ -1196,8 +1722,11 @@ pub fn store_url(track_id: i64) -> String {
 
 /// Ровно `STORE_PREFIX` и номер из цифр (без знака, не ноль, до 19 цифр).
 pub fn is_store_url(url: &str) -> bool {
-    url.strip_prefix(STORE_PREFIX)
-        .is_some_and(|n| (1..=19).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<i64>().is_ok_and(|id| id > 0))
+    url.strip_prefix(STORE_PREFIX).is_some_and(|n| {
+        (1..=19).contains(&n.len())
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && n.parse::<i64>().is_ok_and(|id| id > 0)
+    })
 }
 
 /// Итог «Забыть»: убранные задания и вышли ли из нынешнего входа — даже если снимок убрать
@@ -1210,7 +1739,11 @@ pub struct ForgetDto {
 }
 
 pub fn forget_dto(dropped: Vec<i64>, signed_out: bool, forgot: Result<(), AppError>) -> ForgetDto {
-    ForgetDto { dropped, signed_out, error: forgot.err().map(UiError::from) }
+    ForgetDto {
+        dropped,
+        signed_out,
+        error: forgot.err().map(UiError::from),
+    }
 }
 
 /// Подсказка про окно Связки ключей на время одного шага. Показывает `on_slow` (если шаг
@@ -1224,7 +1757,11 @@ pub struct HintScope<'a, F: Fn(Option<String>)> {
 
 impl<'a, F: Fn(Option<String>)> HintScope<'a, F> {
     pub fn new(active: &'a std::sync::atomic::AtomicUsize, emit: F) -> Self {
-        Self { emit, active, fired: std::sync::atomic::AtomicBool::new(false) }
+        Self {
+            emit,
+            active,
+            fired: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
     pub fn on_slow(&self) {
@@ -1254,11 +1791,33 @@ impl<F: Fn(Option<String>)> Drop for HintScope<'_, F> {
 mod tests {
     #[test]
     fn broken_metadata_is_a_version_without_details() {
-        let m = meta_or_blank(Err(AppError::VersionMetaBroken { released: Some("2022-04-04T11:59:04".into()) })).unwrap();
-        assert_eq!(version_dto("7", Some(&m)), VersionDto { id: "7".into(), display: None, released: Some("2022-04-04".into()), checked: true });
+        let m = meta_or_blank(Err(AppError::VersionMetaBroken {
+            released: Some("2022-04-04T11:59:04".into()),
+        }))
+        .unwrap();
+        assert_eq!(
+            version_dto("7", Some(&m)),
+            VersionDto {
+                id: "7".into(),
+                display: None,
+                released: Some("2022-04-04".into()),
+                checked: true
+            }
+        );
         let m = meta_or_blank(Err(AppError::VersionMetaBroken { released: None })).unwrap();
-        assert_eq!(version_dto("7", Some(&m)), VersionDto { id: "7".into(), display: None, released: None, checked: true });
-        assert_eq!(meta_or_blank(Err(AppError::AppleUnavailable { status: Some(429) })), Err(AppError::AppleUnavailable { status: Some(429) }));
+        assert_eq!(
+            version_dto("7", Some(&m)),
+            VersionDto {
+                id: "7".into(),
+                display: None,
+                released: None,
+                checked: true
+            }
+        );
+        assert_eq!(
+            meta_or_blank(Err(AppError::AppleUnavailable { status: Some(429) })),
+            Err(AppError::AppleUnavailable { status: Some(429) })
+        );
     }
 
     use super::*;
@@ -1266,7 +1825,10 @@ mod tests {
 
     #[test]
     fn store_url_only_for_app_ids() {
-        assert_eq!(store_url(1631810724), "https://apps.apple.com/ru/app/id1631810724");
+        assert_eq!(
+            store_url(1631810724),
+            "https://apps.apple.com/ru/app/id1631810724"
+        );
         assert!(is_store_url(&store_url(1631810724)));
         for bad in [
             "",
@@ -1299,10 +1861,18 @@ mod tests {
             purchaser: Some("person@example.com".into()),
             account_folder: None,
         };
-        let out = crate::dropped::Outcome { copies: vec![copy], ids: vec![492224193], errors: vec![AppError::NotIpa] };
+        let out = crate::dropped::Outcome {
+            copies: vec![copy],
+            ids: vec![492224193],
+            errors: vec![AppError::NotIpa],
+        };
         let dto = drop_dto(out, false);
         assert_eq!(dto.copies[0].path, "/lib/a.ipa");
-        assert!(!serde_json::to_string(&dto).unwrap().contains("person@example.com"));
+        assert!(
+            !serde_json::to_string(&dto)
+                .unwrap()
+                .contains("person@example.com")
+        );
         assert_eq!(dto.ids, vec![492224193]);
         assert_eq!(dto.errors[0].code, "not_ipa");
         assert!(!dto.no_files);
@@ -1313,7 +1883,10 @@ mod tests {
     #[test]
     fn forget_keeps_dropped_jobs_with_the_error() {
         let ok = forget_dto(vec![3], true, Ok(()));
-        assert_eq!((ok.dropped.clone(), ok.signed_out, ok.error), (vec![3], true, None));
+        assert_eq!(
+            (ok.dropped.clone(), ok.signed_out, ok.error),
+            (vec![3], true, None)
+        );
         let half = forget_dto(vec![3, 4], true, Err(AppError::Busy));
         assert_eq!((half.dropped, half.signed_out), (vec![3, 4], true));
         assert_eq!(half.error.unwrap().code, "busy");
@@ -1344,35 +1917,81 @@ mod tests {
     #[test]
     fn ui_error_text_and_code() {
         let e = UiError::from(AppError::WrongCredentials);
-        assert_eq!(e.text, "Apple не принял пароль или код. Проверьте и попробуйте снова.");
+        assert_eq!(
+            e.text,
+            "Apple не принял пароль или код. Проверьте и попробуйте снова."
+        );
         assert_eq!((e.code.as_str(), e.retryable), ("wrong_credentials", false));
         let e = UiError::from(AppError::AuthCodeRequired);
         assert_eq!(e.code, "auth_code_required");
         let e = UiError::from(AppError::AppleUnavailable { status: Some(503) });
         assert_eq!((e.code.as_str(), e.retryable), ("apple_unavailable", true));
-        assert_eq!(UiError::from(AppError::DeviceNotFound { drivers_missing: true }).code, "drivers_missing");
-        assert_eq!(UiError::from(AppError::DeviceNotFound { drivers_missing: false }).code, "device_not_found");
+        assert_eq!(
+            UiError::from(AppError::DeviceNotFound {
+                drivers_missing: true
+            })
+            .code,
+            "drivers_missing"
+        );
+        assert_eq!(
+            UiError::from(AppError::DeviceNotFound {
+                drivers_missing: false
+            })
+            .code,
+            "device_not_found"
+        );
         assert_eq!(UiError::from(AppError::BadLink).code, "bad_link");
-        assert_eq!(UiError::from(AppError::BadAccountFolder).code, "bad_account_folder");
+        assert_eq!(
+            UiError::from(AppError::BadAccountFolder).code,
+            "bad_account_folder"
+        );
         assert_eq!(UiError::from(AppError::BadLink).ref_code, None);
     }
 
     /// Подробность в интерфейс не идёт — только короткий код, тот же, что в строке журнала.
     #[test]
     fn unknown_error_has_short_ref_code_matching_the_log() {
-        let a = UiError::from(AppError::Unknown { detail: "partial: denied".into() });
+        let a = UiError::from(AppError::Unknown {
+            detail: "partial: denied".into(),
+        });
         let code = a.ref_code.clone().unwrap();
         assert_eq!(code.len(), 6);
-        assert!(code.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()), "{code}");
-        assert_eq!(UiError::from(AppError::Unknown { detail: "partial: denied".into() }).ref_code, Some(code.clone()));
-        assert_ne!(UiError::from(AppError::Unknown { detail: "other".into() }).ref_code, Some(code.clone()));
-        assert_eq!(error_ref(&AppError::Unknown { detail: "partial: denied".into() }), Some(code));
+        assert!(
+            code.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()),
+            "{code}"
+        );
+        assert_eq!(
+            UiError::from(AppError::Unknown {
+                detail: "partial: denied".into()
+            })
+            .ref_code,
+            Some(code.clone())
+        );
+        assert_ne!(
+            UiError::from(AppError::Unknown {
+                detail: "other".into()
+            })
+            .ref_code,
+            Some(code.clone())
+        );
+        assert_eq!(
+            error_ref(&AppError::Unknown {
+                detail: "partial: denied".into()
+            }),
+            Some(code)
+        );
     }
 
     #[test]
     fn unknown_detail_never_reaches_ui() {
-        let e = UiError::from(AppError::Unknown { detail: "secret-ish {\"x\":1}".into() });
-        assert_eq!((e.code.as_str(), e.text.as_str()), ("unknown", "Что-то пошло не так. Попробуйте ещё раз."));
+        let e = UiError::from(AppError::Unknown {
+            detail: "secret-ish {\"x\":1}".into(),
+        });
+        assert_eq!(
+            (e.code.as_str(), e.text.as_str()),
+            ("unknown", "Что-то пошло не так. Попробуйте ещё раз.")
+        );
         let json = serde_json::to_string(&e).unwrap();
         assert!(!json.contains("secret-ish"), "{json}");
     }
@@ -1389,8 +2008,12 @@ mod tests {
             AppError::AppleChangedLogin,
             AppError::NotLoggedIn,
             AppError::AccountDisabled,
-            AppError::DeviceNotFound { drivers_missing: false },
-            AppError::DeviceNotFound { drivers_missing: true },
+            AppError::DeviceNotFound {
+                drivers_missing: false,
+            },
+            AppError::DeviceNotFound {
+                drivers_missing: true,
+            },
             AppError::DeviceNotTrusted,
             AppError::DeviceLocked,
             AppError::DeviceRejected { reason: "r".into() },
@@ -1400,7 +2023,9 @@ mod tests {
             AppError::Timeout,
             AppError::DownloadStalled,
             AppError::KeychainWaiting,
-            AppError::Unknown { detail: String::new() },
+            AppError::Unknown {
+                detail: String::new(),
+            },
         ];
         let mut codes: Vec<String> = all.into_iter().map(|e| UiError::from(e).code).collect();
         let n = codes.len();
@@ -1425,10 +2050,23 @@ mod tests {
         }
     }
     fn app(id: i64, bundle: &str, name: &str) -> OwnedApp {
-        OwnedApp { id, bundle_id: bundle.into(), name: name.into(), version: "1.0".into(), platforms: vec![] }
+        OwnedApp {
+            id,
+            bundle_id: bundle.into(),
+            name: name.into(),
+            version: "1.0".into(),
+            platforms: vec![],
+        }
     }
     fn saved(id: i64, path: &str) -> SavedIpa {
-        SavedIpa { track_id: Some(id), bundle_id: "b".into(), name: None, version: "1".into(), device_family: vec![], path: path.into() }
+        SavedIpa {
+            track_id: Some(id),
+            bundle_id: "b".into(),
+            name: None,
+            version: "1".into(),
+            device_family: vec![],
+            path: path.into(),
+        }
     }
 
     #[test]
@@ -1466,10 +2104,18 @@ mod tests {
                 other_account: false,
                 purchaser_masked: None,
                 min_ios: None,
+                seller: None,
+                purchased_at: None,
+                disguised: false,
             }
         );
         assert_eq!(
-            (d.rows[1].source, d.rows[1].owned, d.rows[1].has_saved_copy, d.rows[1].bundle_id.as_str()),
+            (
+                d.rows[1].source,
+                d.rows[1].owned,
+                d.rows[1].has_saved_copy,
+                d.rows[1].bundle_id.as_str()
+            ),
             ("purchase", Some(true), false, "com.example.a")
         );
         let json = serde_json::to_value(&d).unwrap();
@@ -1524,20 +2170,78 @@ mod tests {
         }
     }
     fn inst(bundle: &str, version: &str, item: Option<i64>) -> InstalledApp {
-        InstalledApp { bundle_id: bundle.into(), name: bundle.into(), version: version.into(), item_id: item, purchaser: None }
+        InstalledApp {
+            bundle_id: bundle.into(),
+            name: bundle.into(),
+            version: version.into(),
+            item_id: item,
+            purchaser: None,
+        }
     }
 
     #[test]
     fn with_history_keeps_all_entries_separate_from_catalog() {
-        let mut c = Ctx::new(vec![removed(900, "Сбер")]);
-        c.owned = [(555555, true)].into();
+        let mut c = Ctx::new(vec![RemovedApp {
+            aliases: vec!["Т-Банк (Тинькофф)".into()],
+            seller: Some("TBank".into()),
+            disguised: true,
+            category: Some("bank".into()),
+            ..removed(900, "Toastmas")
+        }]);
+        c.owned = [(555555, true), (666666, false)].into();
         let d = catalog_rows(&c.get());
-        let found = [Found { id: 900, name: Some("Сбер".into()) }, Found { id: 555555, name: Some("Почта".into()) }, Found { id: 666666, name: None }];
-        let d = with_history(d, &found, &c.get());
+        let found = [
+            Found {
+                id: 900,
+                name: Some("Toastmas".into()),
+                date: Some("2024-04-14".into()),
+            },
+            Found {
+                id: 555555,
+                name: Some("Почта".into()),
+                date: None,
+            },
+            Found {
+                id: 666666,
+                name: None,
+                date: None,
+            },
+        ];
+        let present_ru: HashSet<i64> = [555555].into();
+        let d = with_history(d, &found, &c.get(), Some(&present_ru));
         assert_eq!(d.rows.iter().filter(|r| r.track_id == 900).count(), 1);
-        assert_eq!(d.rows.iter().find(|r| r.track_id == 900).unwrap().source, "removed");
-        let h: Vec<(i64, &str, &str, Option<bool>)> = d.history_rows.iter().map(|r| (r.track_id, r.name.as_str(), r.source, r.owned)).collect();
-        assert_eq!(h, vec![(900, "Сбер", "history", None), (555555, "Почта", "history", Some(true)), (666666, "Приложение 666666", "history", None)]);
+        assert_eq!(
+            d.rows.iter().find(|r| r.track_id == 900).unwrap().source,
+            "removed"
+        );
+        let h: Vec<(i64, &str, &str, Option<bool>, bool)> = d
+            .history_rows
+            .iter()
+            .map(|r| {
+                (
+                    r.track_id,
+                    r.name.as_str(),
+                    r.source,
+                    r.owned,
+                    r.removed_from_ru,
+                )
+            })
+            .collect();
+        assert_eq!(
+            h,
+            vec![
+                (900, "Toastmas", "history", Some(true), true),
+                (555555, "Почта", "history", Some(true), false),
+                (666666, "Приложение 666666", "history", Some(false), true)
+            ]
+        );
+        assert_eq!(d.history_rows[0].aliases, vec!["Т-Банк (Тинькофф)"]);
+        assert_eq!(d.history_rows[0].seller.as_deref(), Some("TBank"));
+        assert_eq!(
+            d.history_rows[0].purchased_at.as_deref(),
+            Some("2024-04-14")
+        );
+        assert!(d.history_rows[0].disguised);
     }
 
     #[test]
@@ -1546,16 +2250,33 @@ mod tests {
         c.owned = [(900, true), (5, true), (77, true)].into();
         c.latest = [(900, "12.15.0".to_string()), (5, "12.1".to_string())].into();
         c.saved = vec![saved(5, "/x/5.ipa")];
-        c.installed = Some(vec![inst("ru.sberbank.onlineiphone", "12.14.0", Some(900)), inst("ph.telegra.Telegraph", "12.1", None)]);
+        c.installed = Some(vec![
+            inst("ru.sberbank.onlineiphone", "12.14.0", Some(900)),
+            inst("ph.telegra.Telegraph", "12.1", None),
+        ]);
         let r = link_row(900, &c.get(), Some(("Другое".into(), "x".into())));
-        assert_eq!((r.name.as_str(), r.source, r.owned, r.letter.as_deref()), ("Сбер", "removed", Some(true), Some("С")));
+        assert_eq!(
+            (r.name.as_str(), r.source, r.owned, r.letter.as_deref()),
+            ("Сбер", "removed", Some(true), Some("С"))
+        );
         assert_eq!(r.install_state, InstallState::UpdateAvailable);
-        let r = link_row(5, &c.get(), Some(("Telegram".into(), "ph.telegra.Telegraph".into())));
-        assert_eq!((r.name.as_str(), r.bundle_id.as_str(), r.source), ("Telegram", "ph.telegra.Telegraph", "link"));
+        let r = link_row(
+            5,
+            &c.get(),
+            Some(("Telegram".into(), "ph.telegra.Telegraph".into())),
+        );
+        assert_eq!(
+            (r.name.as_str(), r.bundle_id.as_str(), r.source),
+            ("Telegram", "ph.telegra.Telegraph", "link")
+        );
         assert!(r.owned == Some(true) && r.has_saved_copy && !r.removed_from_ru);
         // ссылку человек добавил сам: строка есть, даже если уже стоит
         assert_eq!(
-            (r.installed_version.as_deref(), r.available_version.as_deref(), r.install_state),
+            (
+                r.installed_version.as_deref(),
+                r.available_version.as_deref(),
+                r.install_state
+            ),
             (Some("12.1"), Some("12.1"), InstallState::Installed)
         );
         let r = link_row(77, &c.get(), None);
@@ -1568,12 +2289,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let copy = dir.path().join("900_b_1.ipa");
         std::fs::write(&copy, vec![0u8; 1234]).unwrap();
-        let sber = RemovedApp { aliases: vec!["СБОЛ".into()], category: Some("bank".into()), ..removed(900, "Сбер") };
+        let sber = RemovedApp {
+            aliases: vec!["СБОЛ".into()],
+            category: Some("bank".into()),
+            ..removed(900, "Сбер")
+        };
         let mut c = Ctx::new(vec![sber, removed(901, "Без категории")]);
-        c.saved = vec![SavedIpa { path: copy, ..saved(900, "") }];
+        c.saved = vec![SavedIpa {
+            path: copy,
+            ..saved(900, "")
+        }];
         c.sizes = [(1, 5_000_000)].into();
-        let d = purchase_rows(&c.get(), vec![app(1, "com.example.a", "A"), app(2, "com.example.b", "B")], Some(&[1, 2].into()));
-        let got: Vec<_> = d.rows.iter().map(|r| (r.track_id, r.category, r.aliases.clone(), r.size_bytes)).collect();
+        let d = purchase_rows(
+            &c.get(),
+            vec![app(1, "com.example.a", "A"), app(2, "com.example.b", "B")],
+            Some(&[1, 2].into()),
+        );
+        let got: Vec<_> = d
+            .rows
+            .iter()
+            .map(|r| (r.track_id, r.category, r.aliases.clone(), r.size_bytes))
+            .collect();
         assert_eq!(
             got,
             [
@@ -1586,11 +2322,26 @@ mod tests {
             ]
         );
         let json = serde_json::to_value(&d.rows[3]).unwrap();
-        assert_eq!((&json["category"], &json["size_bytes"], &json["other_account"]), (&serde_json::Value::Null, &serde_json::Value::Null, &serde_json::json!(false)));
+        assert_eq!(
+            (
+                &json["category"],
+                &json["size_bytes"],
+                &json["other_account"]
+            ),
+            (
+                &serde_json::Value::Null,
+                &serde_json::Value::Null,
+                &serde_json::json!(false)
+            )
+        );
     }
 
     fn bought_by(bundle: &str, version: &str, item: i64, purchaser: Option<&str>) -> InstalledApp {
-        InstalledApp { name: format!("Имя {bundle}"), purchaser: purchaser.map(String::from), ..inst(bundle, version, Some(item)) }
+        InstalledApp {
+            name: format!("Имя {bundle}"),
+            purchaser: purchaser.map(String::from),
+            ..inst(bundle, version, Some(item))
+        }
     }
 
     #[test]
@@ -1622,23 +2373,61 @@ mod tests {
         c.owned = [(70, true)].into();
         c.latest = [(70, "2.1".to_string())].into();
         // 80 есть в магазине RU — обычное приложение, в группу не идёт
-        let d = purchase_rows(&c.get(), vec![app(1, "com.example.a", "A")], Some(&[1, 80].into()));
+        let d = purchase_rows(
+            &c.get(),
+            vec![app(1, "com.example.a", "A")],
+            Some(&[1, 80].into()),
+        );
         let phone: Vec<&RowDto> = d.rows.iter().filter(|r| r.source == "phone").collect();
-        assert_eq!(phone.iter().map(|r| r.track_id).collect::<Vec<_>>(), [60, 90, 70], "по имени");
+        assert_eq!(
+            phone.iter().map(|r| r.track_id).collect::<Vec<_>>(),
+            [60, 90, 70],
+            "по имени"
+        );
         let alpha = phone[0];
-        assert_eq!((alpha.name.as_str(), alpha.bundle_id.as_str(), alpha.installed_version.as_deref()), ("Имя com.example.alpha", "com.example.alpha", Some("14.2")));
-        assert_eq!((alpha.owned, alpha.other_account, alpha.removed_from_ru), (None, false, true));
+        assert_eq!(
+            (
+                alpha.name.as_str(),
+                alpha.bundle_id.as_str(),
+                alpha.installed_version.as_deref()
+            ),
+            ("Имя com.example.alpha", "com.example.alpha", Some("14.2"))
+        );
+        assert_eq!(
+            (alpha.owned, alpha.other_account, alpha.removed_from_ru),
+            (None, false, true)
+        );
         let foreign = phone[1];
         assert!(foreign.other_account);
         let json = serde_json::to_string(foreign).unwrap();
-        assert!(!json.contains("other@"), "адрес покупателя не уходит в интерфейс: {json}");
+        assert!(
+            !json.contains("other@"),
+            "адрес покупателя не уходит в интерфейс: {json}"
+        );
         let zeta = phone[2];
-        assert_eq!((zeta.owned, zeta.available_version.as_deref(), zeta.install_state), (Some(true), Some("2.1"), InstallState::UpdateAvailable));
+        assert_eq!(
+            (
+                zeta.owned,
+                zeta.available_version.as_deref(),
+                zeta.install_state
+            ),
+            (Some(true), Some("2.1"), InstallState::UpdateAvailable)
+        );
         // Lookup упал — в магазине ли приложение, неизвестно: группы нет
-        assert!(purchase_rows(&c.get(), vec![], None).rows.iter().all(|r| r.source != "phone"));
+        assert!(
+            purchase_rows(&c.get(), vec![], None)
+                .rows
+                .iter()
+                .all(|r| r.source != "phone")
+        );
         // без телефона группы нет
         c.installed = None;
-        assert!(purchase_rows(&c.get(), vec![], Some(&HashSet::new())).rows.iter().all(|r| r.source != "phone"));
+        assert!(
+            purchase_rows(&c.get(), vec![], Some(&HashSet::new()))
+                .rows
+                .iter()
+                .all(|r| r.source != "phone")
+        );
     }
 
     #[test]
@@ -1648,33 +2437,64 @@ mod tests {
         c.owned = [(60, true)].into();
         c.latest = [(60, "1.1".to_string())].into();
         let e = owned_event(60, &Ok((true, Some("1.1".into()))), &c.get());
-        assert_eq!((e.owned, e.available_version.as_deref(), e.install_state), (Some(true), Some("1.1"), InstallState::UpdateAvailable));
+        assert_eq!(
+            (e.owned, e.available_version.as_deref(), e.install_state),
+            (Some(true), Some("1.1"), InstallState::UpdateAvailable)
+        );
     }
 
     #[test]
     fn phone_row_downloads_by_track_id_like_catalog() {
         // не каталог, своей копии нет — скачивание по trackId
-        let (download, install) = plan_start(vec![(60, "Онлайн".into())], &HashSet::new(), &[], &[], &HashSet::new());
-        assert_eq!((download, install), (vec![(60, "Онлайн".to_string())], vec![]));
+        let (download, install) = plan_start(
+            vec![(60, "Онлайн".into())],
+            &HashSet::new(),
+            &[],
+            &[],
+            &HashSet::new(),
+        );
+        assert_eq!(
+            (download, install),
+            (vec![(60, "Онлайн".to_string())], vec![])
+        );
     }
 
     #[test]
     fn screen_ids_cover_catalog_purchases_phones_store_history_and_links() {
-        let phones: HashMap<String, Vec<InstalledApp>> = [("u1".to_string(), vec![inst("com.example.a", "1", Some(30)), inst("com.example.b", "1", None)])].into();
+        let phones: HashMap<String, Vec<InstalledApp>> = [(
+            "u1".to_string(),
+            vec![
+                inst("com.example.a", "1", Some(30)),
+                inst("com.example.b", "1", None),
+            ],
+        )]
+        .into();
         let taken: HashSet<i64> = [20].into();
         let got = screen_ids(&[10], Some(&taken), &phones, &[40, 10], &[50].into());
         assert_eq!(got, [10, 20, 30, 40, 50].into());
-        assert_eq!(screen_ids(&[], None, &HashMap::new(), &[40], &HashSet::new()), [40].into());
+        assert_eq!(
+            screen_ids(&[], None, &HashMap::new(), &[40], &HashSet::new()),
+            [40].into()
+        );
         // строки «Из истории покупок» и добавленные по ссылке — тоже на экране
-        assert_eq!(screen_ids(&[], None, &HashMap::new(), &[], &[60, 70].into()), [60, 70].into());
+        assert_eq!(
+            screen_ids(&[], None, &HashMap::new(), &[], &[60, 70].into()),
+            [60, 70].into()
+        );
     }
 
     #[test]
     fn owned_result_mapping() {
-        assert_eq!(owned_result(Ok(Some("1.0".into()))), Ok((true, Some("1.0".into()))));
+        assert_eq!(
+            owned_result(Ok(Some("1.0".into()))),
+            Ok((true, Some("1.0".into())))
+        );
         assert_eq!(owned_result(Ok(None)), Ok((true, None)));
         assert_eq!(owned_result(Err(AppError::NotPurchased)), Ok((false, None)));
-        assert_eq!(owned_result(Err(AppError::NotLoggedIn)), Err(AppError::NotLoggedIn));
+        assert_eq!(
+            owned_result(Err(AppError::NotLoggedIn)),
+            Err(AppError::NotLoggedIn)
+        );
         // пропавшее у Apple — отдельный ответ, не «нет прав» и не сбой
         assert_eq!(owned_result(Err(AppError::AppGone)), Err(AppError::AppGone));
     }
@@ -1690,10 +2510,18 @@ mod tests {
 
     #[test]
     fn owned_event_mapping() {
-        let mut c = Ctx::new(vec![removed(1, "A"), removed(2, "B"), removed(3, "C"), removed(4, "D")]);
+        let mut c = Ctx::new(vec![
+            removed(1, "A"),
+            removed(2, "B"),
+            removed(3, "C"),
+            removed(4, "D"),
+        ]);
         c.owned = [(1, true), (2, false), (4, true)].into();
         c.latest = [(1, "12.15.0".to_string()), (4, "2.0".to_string())].into();
-        c.installed = Some(vec![inst("x", "12.14.0", Some(1)), inst("y", "2.0", Some(4))]);
+        c.installed = Some(vec![
+            inst("x", "12.14.0", Some(1)),
+            inst("y", "2.0", Some(4)),
+        ]);
         let e = owned_event(1, &Ok((true, Some("12.15.0".into()))), &c.get());
         assert_eq!(
             e,
@@ -1709,12 +2537,17 @@ mod tests {
         assert_eq!(e.install_state, InstallState::Installed);
         let e = owned_event(2, &Ok((false, None)), &c.get());
         assert_eq!((e.owned, e.error), (Some(false), None));
-        let e = owned_event(3, &Err(AppError::AppleUnavailable { status: Some(503) }), &c.get());
+        let e = owned_event(
+            3,
+            &Err(AppError::AppleUnavailable { status: Some(503) }),
+            &c.get(),
+        );
         assert_eq!(e.owned, None);
         assert_eq!(e.error.unwrap().code, "apple_unavailable");
         // без телефона
         c.installed = None;
-        let json = serde_json::to_value(owned_event(4, &Ok((true, Some("2.0".into()))), &c.get())).unwrap();
+        let json = serde_json::to_value(owned_event(4, &Ok((true, Some("2.0".into()))), &c.get()))
+            .unwrap();
         assert_eq!(
             json,
             serde_json::json!({"track_id": 4, "owned": true, "error": null, "available_version": "2.0", "install_state": "not_installed"})
@@ -1725,7 +2558,10 @@ mod tests {
     fn installed_cache_is_per_udid() {
         let cache = ("a".to_string(), vec![inst("com.example.x", "1", None)]);
         assert_eq!(cached_installed(Some(&cache), "a").len(), 1);
-        assert!(cached_installed(Some(&cache), "b").is_empty(), "другой телефон");
+        assert!(
+            cached_installed(Some(&cache), "b").is_empty(),
+            "другой телефон"
+        );
         assert!(cached_installed(None, "a").is_empty());
     }
 
@@ -1742,9 +2578,18 @@ mod tests {
     fn purchase_rows_apply_versions() {
         let mut c = Ctx::new(vec![removed(900, "Сбер")]);
         c.installed = Some(vec![inst("com.example.a", "1.0", None)]);
-        let buy = vec![OwnedApp { version: "1.1".into(), ..app(1, "com.example.a", "A") }, app(2, "com.example.b", "B")];
+        let buy = vec![
+            OwnedApp {
+                version: "1.1".into(),
+                ..app(1, "com.example.a", "A")
+            },
+            app(2, "com.example.b", "B"),
+        ];
         let d = purchase_rows(&c.get(), buy, Some(&[1, 2].into()));
-        assert_eq!(d.rows.iter().map(|r| r.track_id).collect::<Vec<_>>(), [900, 1, 2]);
+        assert_eq!(
+            d.rows.iter().map(|r| r.track_id).collect::<Vec<_>>(),
+            [900, 1, 2]
+        );
         assert_eq!(d.rows[1].install_state, InstallState::UpdateAvailable);
         assert_eq!(d.rows[2].install_state, InstallState::NotInstalled);
         assert!(!d.ru_check_failed && d.purchases_error.is_none());
@@ -1752,28 +2597,50 @@ mod tests {
     }
 
     #[test]
-    fn owned_check_stops_on_account_errors_only() {
+    fn owned_check_stops_on_account_errors_and_retry_exhaustion() {
         assert!(stops_owned_check(&AppError::NotLoggedIn));
         assert!(stops_owned_check(&AppError::AccountDisabled));
         assert!(stops_owned_check(&AppError::AppleChangedLogin));
-        assert!(!stops_owned_check(&AppError::AppleUnavailable { status: None }));
-        assert!(!stops_owned_check(&AppError::Unknown { detail: String::new() }));
+        assert!(stops_owned_check(&AppError::AppleUnavailable {
+            status: None
+        }));
+        assert!(!stops_owned_check(&AppError::Unknown {
+            detail: String::new()
+        }));
     }
 
     #[test]
     fn job_dto_mapping_and_json() {
         assert_eq!(job_dto(&JobState::Queued), JobDto::Queued);
-        assert_eq!(job_dto(&JobState::Downloading { bytes: 7 }), JobDto::Downloading { bytes: 7 });
-        assert_eq!(job_dto(&JobState::Saved { path: "/x".into() }), JobDto::Saved);
-        assert_eq!(job_dto(&JobState::Installing { percent: 60 }), JobDto::Installing { percent: 60 });
+        assert_eq!(
+            job_dto(&JobState::Downloading { bytes: 7 }),
+            JobDto::Downloading { bytes: 7 }
+        );
+        assert_eq!(
+            job_dto(&JobState::Saved { path: "/x".into() }),
+            JobDto::Saved
+        );
+        assert_eq!(
+            job_dto(&JobState::Installing { percent: 60 }),
+            JobDto::Installing { percent: 60 }
+        );
         assert_eq!(job_dto(&JobState::Installed), JobDto::Installed);
-        let f = job_dto(&JobState::Failed { error: AppError::DeviceLocked, saved: Some("/x".into()) });
+        let f = job_dto(&JobState::Failed {
+            error: AppError::DeviceLocked,
+            saved: Some("/x".into()),
+        });
         let json = serde_json::to_value(&f).unwrap();
         assert_eq!(json["kind"], "failed");
         assert_eq!(json["saved"], true);
         assert_eq!(json["error"]["code"], "device_locked");
-        assert_eq!(serde_json::to_value(JobDto::Installing { percent: 5 }).unwrap(), serde_json::json!({"kind":"installing","percent":5}));
-        assert_eq!(serde_json::to_value(job_dto(&JobState::Waiting { seconds: 5 })).unwrap(), serde_json::json!({"kind":"waiting","seconds":5}));
+        assert_eq!(
+            serde_json::to_value(JobDto::Installing { percent: 5 }).unwrap(),
+            serde_json::json!({"kind":"installing","percent":5})
+        );
+        assert_eq!(
+            serde_json::to_value(job_dto(&JobState::Waiting { seconds: 5 })).unwrap(),
+            serde_json::json!({"kind":"waiting","seconds":5})
+        );
     }
 
     /// Пауза повтора после 429/503 и «Пауза» очереди — скачивание ещё не кончилось: вход не
@@ -1783,17 +2650,32 @@ mod tests {
         for st in [JobState::Waiting { seconds: 10 }, JobState::Paused] {
             let mut downloads = HashSet::from([1]);
             track_download(&mut downloads, 1, &st);
-            assert!(downloads_running(&HashMap::from([(1, st.clone())]), &downloads), "{st:?}");
+            assert!(
+                downloads_running(&HashMap::from([(1, st.clone())]), &downloads),
+                "{st:?}"
+            );
             assert_eq!(retry_action(Some(&st)), RetryAction::Nothing);
-            assert_eq!(copy_retry(Some(&st), std::path::Path::new("/x.ipa")), RetryAction::Nothing);
+            assert_eq!(
+                copy_retry(Some(&st), std::path::Path::new("/x.ipa")),
+                RetryAction::Nothing
+            );
         }
-        assert_eq!(serde_json::to_value(job_dto(&JobState::Paused)).unwrap(), serde_json::json!({"kind":"paused"}));
+        assert_eq!(
+            serde_json::to_value(job_dto(&JobState::Paused)).unwrap(),
+            serde_json::json!({"kind":"paused"})
+        );
     }
 
     #[test]
     fn retry_decision() {
-        let failed = |saved: Option<&str>| JobState::Failed { error: AppError::DeviceLocked, saved: saved.map(PathBuf::from) };
-        assert_eq!(retry_action(Some(&failed(Some("/x/1.ipa")))), RetryAction::Install("/x/1.ipa".into()));
+        let failed = |saved: Option<&str>| JobState::Failed {
+            error: AppError::DeviceLocked,
+            saved: saved.map(PathBuf::from),
+        };
+        assert_eq!(
+            retry_action(Some(&failed(Some("/x/1.ipa")))),
+            RetryAction::Install("/x/1.ipa".into())
+        );
         assert_eq!(retry_action(Some(&failed(None))), RetryAction::Download);
         assert_eq!(retry_action(None), RetryAction::Download);
         for busy in [
@@ -1809,18 +2691,42 @@ mod tests {
 
     #[test]
     fn start_installs_copy_only_for_catalog_rows() {
-        let lib = [saved(2, "/x/2_old.ipa"), saved(2, "/x/2_new.ipa"), saved(5, "/x/5.ipa"), SavedIpa { track_id: None, ..saved(3, "/x/b_1.ipa") }];
+        let lib = [
+            saved(2, "/x/2_old.ipa"),
+            saved(2, "/x/2_new.ipa"),
+            saved(5, "/x/5.ipa"),
+            SavedIpa {
+                track_id: None,
+                ..saved(3, "/x/b_1.ipa")
+            },
+        ];
         let catalog: HashSet<i64> = [2, 3].into();
-        let items = vec![(1, "A".into()), (2, "B".into()), (3, "C".into()), (5, "D".into())];
+        let items = vec![
+            (1, "A".into()),
+            (2, "B".into()),
+            (3, "C".into()),
+            (5, "D".into()),
+        ];
         let (down, inst) = plan_start(items, &catalog, &lib, &[], &HashSet::new());
         // 5 — покупка с копией: всё равно скачивается свежая версия
-        assert_eq!(down, vec![(1, "A".to_string()), (3, "C".to_string()), (5, "D".to_string())]);
+        assert_eq!(
+            down,
+            vec![
+                (1, "A".to_string()),
+                (3, "C".to_string()),
+                (5, "D".to_string())
+            ]
+        );
         assert_eq!(inst.iter().map(|x| x.0).collect::<Vec<_>>(), [2]);
     }
 
     #[test]
     fn start_installs_unknown_account_copy_directly() {
-        let unknown = [saved(8, "/x/8_u.ipa"), saved(2, "/x/2_u.ipa"), saved(9, "/x/9_u.ipa")];
+        let unknown = [
+            saved(8, "/x/8_u.ipa"),
+            saved(2, "/x/2_u.ipa"),
+            saved(9, "/x/9_u.ipa"),
+        ];
         let lib = [saved(9, "/x/me/9.ipa")];
         let catalog: HashSet<i64> = [2].into();
         let items = vec![(8, "U".into()), (2, "C".into()), (9, "M".into())];
@@ -1846,23 +2752,58 @@ mod tests {
     fn rows_carry_minimum_ios_of_what_will_be_installed() {
         let mut c = Ctx::new(vec![removed(900, "Сбер"), removed(901, "ВТБ")]);
         c.saved = vec![saved(900, "/x/900_b_1.ipa")];
-        c.min_os = [(1, "16.0".to_string()), (900, "15.0".to_string()), (901, "14.0".to_string())].into();
-        let d = purchase_rows(&c.get(), vec![app(1, "com.example.a", "A"), app(2, "com.example.b", "B")], Some(&[1, 2].into()));
-        let got: Vec<_> = d.rows.iter().map(|r| (r.track_id, r.min_ios.clone())).collect();
+        c.min_os = [
+            (1, "16.0".to_string()),
+            (900, "15.0".to_string()),
+            (901, "14.0".to_string()),
+        ]
+        .into();
+        let d = purchase_rows(
+            &c.get(),
+            vec![app(1, "com.example.a", "A"), app(2, "com.example.b", "B")],
+            Some(&[1, 2].into()),
+        );
+        let got: Vec<_> = d
+            .rows
+            .iter()
+            .map(|r| (r.track_id, r.min_ios.clone()))
+            .collect();
         // 900 ставится из копии: минимальная iOS последней версии к ней не относится
-        assert_eq!(got, [(900, None), (901, Some("14.0".into())), (1, Some("16.0".into())), (2, None)]);
-        let found = vec![crate::lookup::StoreApp { min_os: Some("17.2".into()), ..store_app(14, "Новое") }];
-        assert_eq!(store_rows(found, &HashSet::new(), &c.get())[0].min_ios.as_deref(), Some("17.2"));
+        assert_eq!(
+            got,
+            [
+                (900, None),
+                (901, Some("14.0".into())),
+                (1, Some("16.0".into())),
+                (2, None)
+            ]
+        );
+        let found = vec![crate::lookup::StoreApp {
+            min_os: Some("17.2".into()),
+            ..store_app(14, "Новое")
+        }];
+        assert_eq!(
+            store_rows(found, &HashSet::new(), &c.get())[0]
+                .min_ios
+                .as_deref(),
+            Some("17.2")
+        );
         c.owned = [(1, true)].into();
         assert_eq!(link_row(1, &c.get(), None).min_ios.as_deref(), Some("16.0"));
-        assert_eq!(serde_json::to_value(&d.rows[3]).unwrap()["min_ios"], serde_json::Value::Null);
+        assert_eq!(
+            serde_json::to_value(&d.rows[3]).unwrap()["min_ios"],
+            serde_json::Value::Null
+        );
     }
 
     #[test]
     fn versions_page_newest_first() {
         let ids: Vec<String> = (0..12).map(|i| format!("v{i}")).collect();
         let (page, more) = versions_page(&ids, None, 10);
-        assert_eq!(page, (2..12).rev().map(|i| format!("v{i}")).collect::<Vec<_>>());
+        assert_eq!(
+            page,
+            (2..12).rev().map(|i| format!("v{i}")).collect::<Vec<_>>()
+        );
         assert!(more);
         let (page, more) = versions_page(&ids, Some("v2"), 10);
         assert_eq!(page, ["v1", "v0"]);
@@ -1880,44 +2821,97 @@ mod tests {
         assert_eq!(g.wait_left(t0), None, "только 429");
         g.note(&AppError::AppleUnavailable { status: Some(429) }, t0);
         assert_eq!(g.wait_left(t0), Some(60));
-        assert_eq!(g.wait_left(t0 + Duration::from_millis(30_500)), Some(30), "секунды вверх");
+        assert_eq!(
+            g.wait_left(t0 + Duration::from_millis(30_500)),
+            Some(30),
+            "секунды вверх"
+        );
         assert_eq!(g.wait_left(t0 + Duration::from_secs(60)), None);
         let e = versions_error(AppError::AppleUnavailable { status: Some(429) }, Some(42));
-        assert_eq!(e.text, "Apple просит подождать: слишком много запросов о версиях. Можно снова через 42 с.");
+        assert_eq!(
+            e.text,
+            "Apple просит подождать: слишком много запросов о версиях. Можно снова через 42 с."
+        );
     }
 
     #[test]
     fn find_version_only_for_an_iphone_target() {
-        let phone = |udid: &str, class: &str| PhoneInfo { udid: udid.into(), name: "n".into(), ios_version: "15.8".into(), device_class: class.into(), product_type: "p".into() };
+        let phone = |udid: &str, class: &str| PhoneInfo {
+            udid: udid.into(),
+            name: "n".into(),
+            ios_version: "15.8".into(),
+            device_class: class.into(),
+            product_type: "p".into(),
+        };
         let list = [phone("A", "iPhone"), phone("B", "iPad")];
         assert_eq!(target_ios(&list, Some("A")), Ok("15.8".to_string()));
-        assert_eq!(target_ios(&list, Some("B")), Err(AppError::DeviceRejected { reason: "Подходящую версию ищем только для iPhone".into() }));
-        assert_eq!(target_ios(&list, None), Err(AppError::DeviceNotFound { drivers_missing: false }));
-        assert_eq!(target_ios(&list, Some("C")), Err(AppError::DeviceNotFound { drivers_missing: false }));
+        assert_eq!(
+            target_ios(&list, Some("B")),
+            Err(AppError::DeviceRejected {
+                reason: "Подходящую версию ищем только для iPhone".into()
+            })
+        );
+        assert_eq!(
+            target_ios(&list, None),
+            Err(AppError::DeviceNotFound {
+                drivers_missing: false
+            })
+        );
+        assert_eq!(
+            target_ios(&list, Some("C")),
+            Err(AppError::DeviceNotFound {
+                drivers_missing: false
+            })
+        );
     }
 
     #[test]
     fn unasked_version_is_marked() {
         assert!(!version_dto("1", None).checked);
-        let m = crate::ios_compat::VersionMeta { display: "1.0".into(), released: None };
+        let m = crate::ios_compat::VersionMeta {
+            display: "1.0".into(),
+            released: None,
+        };
         assert!(version_dto("1", Some(&m)).checked);
     }
 
     #[test]
     fn versions_error_explains_429() {
         let e = versions_error(AppError::AppleUnavailable { status: Some(429) }, None);
-        assert_eq!((e.code.as_str(), e.text.as_str()), ("apple_unavailable", "Apple просит подождать: слишком много запросов о версиях. Попробуйте через несколько минут."));
-        assert_eq!(versions_error(AppError::NotPurchased, Some(5)).text, AppError::NotPurchased.user_text());
+        assert_eq!(
+            (e.code.as_str(), e.text.as_str()),
+            (
+                "apple_unavailable",
+                "Apple просит подождать: слишком много запросов о версиях. Попробуйте через несколько минут."
+            )
+        );
+        assert_eq!(
+            versions_error(AppError::NotPurchased, Some(5)).text,
+            AppError::NotPurchased.user_text()
+        );
     }
 
     /// Покупки не загрузились: строки копий называются по имени из ipa, не по bundle id.
     #[test]
     fn saved_rows_use_the_copy_name() {
         let mut c = Ctx::new(vec![]);
-        c.saved = vec![SavedIpa { name: Some("СберБанк Онлайн".into()), ..saved(7, "/x/7_b_1.ipa") }, saved(8, "/x/8_b_1.ipa")];
-        c.unknown = vec![SavedIpa { name: Some("Чужое".into()), ..saved(9, "/x/9_u_1.ipa") }];
+        c.saved = vec![
+            SavedIpa {
+                name: Some("СберБанк Онлайн".into()),
+                ..saved(7, "/x/7_b_1.ipa")
+            },
+            saved(8, "/x/8_b_1.ipa"),
+        ];
+        c.unknown = vec![SavedIpa {
+            name: Some("Чужое".into()),
+            ..saved(9, "/x/9_u_1.ipa")
+        }];
         let d = rows_without_purchases(&c.get(), AppError::NotLoggedIn);
-        let mut names: Vec<_> = d.rows.iter().map(|r| (r.track_id, r.name.as_str())).collect();
+        let mut names: Vec<_> = d
+            .rows
+            .iter()
+            .map(|r| (r.track_id, r.name.as_str()))
+            .collect();
         names.sort();
         assert_eq!(names, [(7, "СберБанк Онлайн"), (8, "b"), (9, "Чужое")]);
     }
@@ -1927,131 +2921,369 @@ mod tests {
         let mut c = Ctx::new(vec![removed(900, "Сбер")]);
         c.saved = vec![saved(7, "/x/me/7_b_1.ipa")];
         c.unknown = vec![
-            SavedIpa { bundle_id: "com.example.u".into(), ..saved(5, "/x/5_com.example.u_1.ipa") },
+            SavedIpa {
+                bundle_id: "com.example.u".into(),
+                ..saved(5, "/x/5_com.example.u_1.ipa")
+            },
             saved(900, "/x/900_u.ipa"), // уже есть строка каталога
             saved(7, "/x/7_u.ipa"),     // уже есть своя копия
-            SavedIpa { track_id: None, ..saved(0, "/x/old_1.ipa") },
+            SavedIpa {
+                track_id: None,
+                ..saved(0, "/x/old_1.ipa")
+            },
         ];
         let d = catalog_rows(&c.get());
-        assert_eq!(d.rows.iter().map(|r| (r.track_id, r.unknown_account)).collect::<Vec<_>>(), [(900, false), (7, false), (5, true)]);
+        assert_eq!(
+            d.rows
+                .iter()
+                .map(|r| (r.track_id, r.unknown_account))
+                .collect::<Vec<_>>(),
+            [(900, false), (7, false), (5, true)]
+        );
         let u = &d.rows[2];
-        assert_eq!((u.source, u.has_saved_copy, u.bundle_id.as_str()), ("saved", true, "com.example.u"));
+        assert_eq!(
+            (u.source, u.has_saved_copy, u.bundle_id.as_str()),
+            ("saved", true, "com.example.u")
+        );
         // после покупок: та же строка, если такой покупки нет
-        let p = purchase_rows(&c.get(), vec![app(1, "com.example.a", "Alpha")], Some(&HashSet::new()));
-        assert_eq!(p.rows.iter().map(|r| (r.track_id, r.unknown_account)).collect::<Vec<_>>(), [(900, false), (1, false), (5, true)]);
-        let p = purchase_rows(&c.get(), vec![app(5, "com.example.u", "U")], Some(&HashSet::new()));
-        assert_eq!(p.rows.iter().filter(|r| r.track_id == 5).map(|r| r.unknown_account).collect::<Vec<_>>(), [false], "покупка главнее");
+        let p = purchase_rows(
+            &c.get(),
+            vec![app(1, "com.example.a", "Alpha")],
+            Some(&HashSet::new()),
+        );
+        assert_eq!(
+            p.rows
+                .iter()
+                .map(|r| (r.track_id, r.unknown_account))
+                .collect::<Vec<_>>(),
+            [(900, false), (1, false), (5, true)]
+        );
+        let p = purchase_rows(
+            &c.get(),
+            vec![app(5, "com.example.u", "U")],
+            Some(&HashSet::new()),
+        );
+        assert_eq!(
+            p.rows
+                .iter()
+                .filter(|r| r.track_id == 5)
+                .map(|r| r.unknown_account)
+                .collect::<Vec<_>>(),
+            [false],
+            "покупка главнее"
+        );
     }
 
     #[test]
     fn fallback_copy_only_for_login_and_server_errors() {
-        let lib = [SavedIpa { version: "9.1".into(), ..saved(5, "/x/5_b_9.1.ipa") }];
-        for e in [AppError::AppleChangedLogin, AppError::AppleUnavailable { status: Some(503) }, AppError::NotLoggedIn, AppError::Timeout, AppError::DownloadStalled, AppError::ConnectionFailed { detail: "dns".into() }, AppError::AppleAuthRejected { detail: "204".into() }, AppError::AccountActionRequired { detail: "terms".into() }] {
-            assert_eq!(fallback_copy(&e, 5, &lib), Some((PathBuf::from("/x/5_b_9.1.ipa"), "9.1".into())), "{e:?}");
+        let lib = [SavedIpa {
+            version: "9.1".into(),
+            ..saved(5, "/x/5_b_9.1.ipa")
+        }];
+        for e in [
+            AppError::AppleChangedLogin,
+            AppError::AppleUnavailable { status: Some(503) },
+            AppError::NotLoggedIn,
+            AppError::Timeout,
+            AppError::DownloadStalled,
+            AppError::ConnectionFailed {
+                detail: "dns".into(),
+            },
+            AppError::AppleAuthRejected {
+                detail: "204".into(),
+            },
+            AppError::AccountActionRequired {
+                detail: "terms".into(),
+            },
+        ] {
+            assert_eq!(
+                fallback_copy(&e, 5, &lib),
+                Some((PathBuf::from("/x/5_b_9.1.ipa"), "9.1".into())),
+                "{e:?}"
+            );
         }
-        assert_eq!(fallback_copy(&AppError::NotLoggedIn, 6, &lib), None, "копии нет");
-        for e in [AppError::NotPurchased, AppError::NoDiskSpace { need_mb: 1 }, AppError::Unknown { detail: String::new() }] {
+        assert_eq!(
+            fallback_copy(&AppError::NotLoggedIn, 6, &lib),
+            None,
+            "копии нет"
+        );
+        for e in [
+            AppError::NotPurchased,
+            AppError::NoDiskSpace { need_mb: 1 },
+            AppError::Unknown {
+                detail: String::new(),
+            },
+        ] {
             assert_eq!(fallback_copy(&e, 5, &lib), None, "{e:?}");
         }
     }
 
     #[test]
     fn job_event_json_has_from_saved() {
-        let ev = JobEvent { track_id: 5, state: JobDto::Queued, from_saved: Some("9.1".into()) };
-        assert_eq!(serde_json::to_value(ev).unwrap(), serde_json::json!({"track_id":5,"state":{"kind":"queued"},"from_saved":"9.1"}));
+        let ev = JobEvent {
+            track_id: 5,
+            state: JobDto::Queued,
+            from_saved: Some("9.1".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(ev).unwrap(),
+            serde_json::json!({"track_id":5,"state":{"kind":"queued"},"from_saved":"9.1"})
+        );
     }
 
     #[test]
     fn rows_without_purchases_keep_catalog_and_copies() {
         let lib = [
             saved(900, "/x/900_b_1.ipa"),
-            SavedIpa { bundle_id: "com.example.k".into(), version: "2.0".into(), ..saved(7, "/x/7_com.example.k_2.0.ipa") },
-            SavedIpa { track_id: None, ..saved(0, "/x/old_1.ipa") },
+            SavedIpa {
+                bundle_id: "com.example.k".into(),
+                version: "2.0".into(),
+                ..saved(7, "/x/7_com.example.k_2.0.ipa")
+            },
+            SavedIpa {
+                track_id: None,
+                ..saved(0, "/x/old_1.ipa")
+            },
         ];
         let mut c = Ctx::new(vec![removed(900, "Сбер")]);
         c.saved = lib.to_vec();
         c.installed = Some(vec![inst("com.example.k", "1.0", None)]);
         let full = catalog_rows(&c.get());
         assert_eq!(full.purchases_error, None);
-        assert_eq!(full.rows.iter().map(|r| r.track_id).collect::<Vec<_>>(), [900, 7]);
-        assert_eq!(full.rows[1].install_state, InstallState::UpdateAvailable, "у копии известен bundle id");
+        assert_eq!(
+            full.rows.iter().map(|r| r.track_id).collect::<Vec<_>>(),
+            [900, 7]
+        );
+        assert_eq!(
+            full.rows[1].install_state,
+            InstallState::UpdateAvailable,
+            "у копии известен bundle id"
+        );
         let d = rows_without_purchases(&c.get(), AppError::AppleChangedLogin);
-        assert_eq!(d.purchases_error.as_ref().map(|e| e.code.as_str()), Some("apple_changed_login"));
-        assert!(!d.ru_check_failed, "сверку не делали — подсказку о сбое не показываем");
-        assert_eq!(d.rows.iter().map(|r| r.track_id).collect::<Vec<_>>(), [900, 7]);
-        assert_eq!((d.rows[0].source, d.rows[0].has_saved_copy), ("removed", true));
+        assert_eq!(
+            d.purchases_error.as_ref().map(|e| e.code.as_str()),
+            Some("apple_changed_login")
+        );
+        assert!(
+            !d.ru_check_failed,
+            "сверку не делали — подсказку о сбое не показываем"
+        );
+        assert_eq!(
+            d.rows.iter().map(|r| r.track_id).collect::<Vec<_>>(),
+            [900, 7]
+        );
+        assert_eq!(
+            (d.rows[0].source, d.rows[0].has_saved_copy),
+            ("removed", true)
+        );
         let k = &d.rows[1];
-        assert_eq!((k.source, k.name.as_str(), k.version.as_str(), k.has_saved_copy), ("saved", "com.example.k", "2.0", true));
-        assert_eq!(rows_dto(crate::catalog::build_rows(&[], &HashMap::new(), vec![], None, &[])).purchases_error, None);
+        assert_eq!(
+            (
+                k.source,
+                k.name.as_str(),
+                k.version.as_str(),
+                k.has_saved_copy
+            ),
+            ("saved", "com.example.k", "2.0", true)
+        );
+        assert_eq!(
+            rows_dto(crate::catalog::build_rows(
+                &[],
+                &HashMap::new(),
+                vec![],
+                None,
+                &[]
+            ))
+            .purchases_error,
+            None
+        );
     }
 
     #[test]
     fn copy_device_needs_connected_phone_and_ignores_choice() {
         let phones = [ph("iPhone", "A"), ph("iPhone", "B")];
         assert_eq!(copy_device(&phones, "B"), Ok("B".to_string()));
-        assert_eq!(copy_device(&phones, "C"), Err(AppError::DeviceNotFound { drivers_missing: false }));
-        assert_eq!(copy_device(&[], "A"), Err(AppError::DeviceNotFound { drivers_missing: false }));
+        assert_eq!(
+            copy_device(&phones, "C"),
+            Err(AppError::DeviceNotFound {
+                drivers_missing: false
+            })
+        );
+        assert_eq!(
+            copy_device(&[], "A"),
+            Err(AppError::DeviceNotFound {
+                drivers_missing: false
+            })
+        );
     }
 
     fn ph(class: &str, udid: &str) -> PhoneInfo {
-        PhoneInfo { udid: udid.into(), name: "n".into(), ios_version: "17".into(), device_class: class.into(), product_type: "p".into() }
+        PhoneInfo {
+            udid: udid.into(),
+            name: "n".into(),
+            ios_version: "17".into(),
+            device_class: class.into(),
+            product_type: "p".into(),
+        }
     }
 
     #[test]
     fn target_resolution() {
         let (a, b, pad) = (ph("iPhone", "a"), ph("iPhone", "b"), ph("iPad", "p"));
-        assert_eq!(resolve_target(&[a.clone(), pad.clone()], None), Some("a".into()));
+        assert_eq!(
+            resolve_target(&[a.clone(), pad.clone()], None),
+            Some("a".into())
+        );
         assert_eq!(resolve_target(&[a.clone(), b.clone()], None), None);
-        assert_eq!(resolve_target(&[a.clone(), b.clone()], Some("b")), Some("b".into()));
-        assert_eq!(resolve_target(&[a.clone(), pad.clone()], Some("p")), Some("p".into()), "iPad можно выбрать руками");
-        assert_eq!(resolve_target(&[a], Some("b")), None, "выбранный отключён — не ставить на другой");
+        assert_eq!(
+            resolve_target(&[a.clone(), b.clone()], Some("b")),
+            Some("b".into())
+        );
+        assert_eq!(
+            resolve_target(&[a.clone(), pad.clone()], Some("p")),
+            Some("p".into()),
+            "iPad можно выбрать руками"
+        );
+        assert_eq!(
+            resolve_target(&[a], Some("b")),
+            None,
+            "выбранный отключён — не ставить на другой"
+        );
         assert_eq!(resolve_target(&[], None), None);
     }
 
     #[test]
     fn take_waiting_marks_queued_once() {
         let mut jobs: HashMap<i64, JobState> = [
-            (1, JobState::Saved { path: "/x/1.ipa".into() }),
+            (
+                1,
+                JobState::Saved {
+                    path: "/x/1.ipa".into(),
+                },
+            ),
             (2, JobState::Installed),
-            (3, JobState::Failed { error: AppError::DeviceLocked, saved: Some("/x/3.ipa".into()) }),
-            (4, JobState::Saved { path: "/x/4.ipa".into() }),
+            (
+                3,
+                JobState::Failed {
+                    error: AppError::DeviceLocked,
+                    saved: Some("/x/3.ipa".into()),
+                },
+            ),
+            (
+                4,
+                JobState::Saved {
+                    path: "/x/4.ipa".into(),
+                },
+            ),
         ]
         .into();
         let mut w = take_waiting(&mut jobs, &HashSet::new(), &HashMap::new(), Some("U1"));
         w.sort();
-        assert_eq!(w, vec![(1, PathBuf::from("/x/1.ipa")), (4, PathBuf::from("/x/4.ipa"))]);
-        assert_eq!((&jobs[&1], &jobs[&4]), (&JobState::Queued, &JobState::Queued));
-        assert!(take_waiting(&mut jobs, &HashSet::new(), &HashMap::new(), Some("U1")).is_empty(), "второй вызов ничего не ставит");
+        assert_eq!(
+            w,
+            vec![
+                (1, PathBuf::from("/x/1.ipa")),
+                (4, PathBuf::from("/x/4.ipa"))
+            ]
+        );
+        assert_eq!(
+            (&jobs[&1], &jobs[&4]),
+            (&JobState::Queued, &JobState::Queued)
+        );
+        assert!(
+            take_waiting(&mut jobs, &HashSet::new(), &HashMap::new(), Some("U1")).is_empty(),
+            "второй вызов ничего не ставит"
+        );
         assert!(matches!(jobs[&3], JobState::Failed { .. }));
     }
 
     #[test]
     fn take_waiting_skips_download_only() {
-        let mut jobs: HashMap<i64, JobState> =
-            [(1, JobState::Saved { path: "/x/1.ipa".into() }), (2, JobState::Saved { path: "/x/2.ipa".into() })].into();
-        assert_eq!(take_waiting(&mut jobs, &[2].into(), &HashMap::new(), Some("U1")), vec![(1, PathBuf::from("/x/1.ipa"))]);
+        let mut jobs: HashMap<i64, JobState> = [
+            (
+                1,
+                JobState::Saved {
+                    path: "/x/1.ipa".into(),
+                },
+            ),
+            (
+                2,
+                JobState::Saved {
+                    path: "/x/2.ipa".into(),
+                },
+            ),
+        ]
+        .into();
+        assert_eq!(
+            take_waiting(&mut jobs, &[2].into(), &HashMap::new(), Some("U1")),
+            vec![(1, PathBuf::from("/x/1.ipa"))]
+        );
         // «Только скачать»: остаётся «Сохранено», телефон его не ставит
-        assert_eq!(jobs[&2], JobState::Saved { path: "/x/2.ipa".into() });
+        assert_eq!(
+            jobs[&2],
+            JobState::Saved {
+                path: "/x/2.ipa".into()
+            }
+        );
     }
 
     /// Продолженное задание со своим телефоном: на другой телефон не ставится, на свой — да.
     #[test]
     fn take_waiting_keeps_pinned_jobs_for_their_own_phone() {
-        let mut jobs: HashMap<i64, JobState> =
-            [(1, JobState::Saved { path: "/x/1.ipa".into() }), (2, JobState::Saved { path: "/x/2.ipa".into() })].into();
+        let mut jobs: HashMap<i64, JobState> = [
+            (
+                1,
+                JobState::Saved {
+                    path: "/x/1.ipa".into(),
+                },
+            ),
+            (
+                2,
+                JobState::Saved {
+                    path: "/x/2.ipa".into(),
+                },
+            ),
+        ]
+        .into();
         let pinned = HashMap::from([(2, "MINE".to_string())]);
-        assert_eq!(take_waiting(&mut jobs, &HashSet::new(), &pinned, Some("OTHER")), vec![(1, PathBuf::from("/x/1.ipa"))]);
-        assert_eq!(jobs[&2], JobState::Saved { path: "/x/2.ipa".into() }, "ждёт свой телефон");
-        assert_eq!(take_waiting(&mut jobs, &HashSet::new(), &pinned, Some("MINE")), vec![(2, PathBuf::from("/x/2.ipa"))]);
+        assert_eq!(
+            take_waiting(&mut jobs, &HashSet::new(), &pinned, Some("OTHER")),
+            vec![(1, PathBuf::from("/x/1.ipa"))]
+        );
+        assert_eq!(
+            jobs[&2],
+            JobState::Saved {
+                path: "/x/2.ipa".into()
+            },
+            "ждёт свой телефон"
+        );
+        assert_eq!(
+            take_waiting(&mut jobs, &HashSet::new(), &pinned, Some("MINE")),
+            vec![(2, PathBuf::from("/x/2.ipa"))]
+        );
     }
 
     #[test]
     fn drop_pending_keeps_copy_installs() {
         let mut jobs = HashMap::new();
-        jobs.insert(-3, JobState::Saved { path: "/c.ipa".into() });
+        jobs.insert(
+            -3,
+            JobState::Saved {
+                path: "/c.ipa".into(),
+            },
+        );
         jobs.insert(-4, JobState::Queued);
-        jobs.insert(9, JobState::Saved { path: "/d.ipa".into() });
-        assert_eq!(drop_pending(&mut jobs, &[-4]), vec![9], "копии от аккаунта не зависят");
+        jobs.insert(
+            9,
+            JobState::Saved {
+                path: "/d.ipa".into(),
+            },
+        );
+        assert_eq!(
+            drop_pending(&mut jobs, &[-4]),
+            vec![9],
+            "копии от аккаунта не зависят"
+        );
         assert!(jobs.contains_key(&-3) && jobs.contains_key(&-4));
     }
 
@@ -2059,11 +3291,22 @@ mod tests {
     fn drop_pending_removes_only_queued_and_saved() {
         let mut jobs: HashMap<i64, JobState> = [
             (1, JobState::Queued),
-            (2, JobState::Saved { path: "/x/2.ipa".into() }),
+            (
+                2,
+                JobState::Saved {
+                    path: "/x/2.ipa".into(),
+                },
+            ),
             (3, JobState::Installing { percent: 40 }),
             (4, JobState::Downloading { bytes: 1 }),
             (5, JobState::Installed),
-            (6, JobState::Failed { error: AppError::DeviceLocked, saved: None }),
+            (
+                6,
+                JobState::Failed {
+                    error: AppError::DeviceLocked,
+                    saved: None,
+                },
+            ),
         ]
         .into();
         jobs.insert(7, JobState::Queued);
@@ -2071,14 +3314,19 @@ mod tests {
         assert_eq!(drop_pending(&mut jobs, &[1, 99]), vec![1, 2]);
         let mut left: Vec<i64> = jobs.keys().copied().collect();
         left.sort();
-        assert_eq!(left, vec![3, 4, 5, 6, 7], "идущую установку и итоги не трогаем");
+        assert_eq!(
+            left,
+            vec![3, 4, 5, 6, 7],
+            "идущую установку и итоги не трогаем"
+        );
         assert!(drop_pending(&mut jobs, &[]).is_empty());
     }
 
     /// Прерванное «Паузой» ждёт в очереди, как `Queued`: отброшено очередью — убирается.
     #[test]
     fn drop_pending_removes_paused_the_queue_dropped() {
-        let mut jobs: HashMap<i64, JobState> = [(1, JobState::Paused), (2, JobState::Paused)].into();
+        let mut jobs: HashMap<i64, JobState> =
+            [(1, JobState::Paused), (2, JobState::Paused)].into();
         assert_eq!(drop_pending(&mut jobs, &[1]), vec![1]);
         assert!(jobs.contains_key(&2));
     }
@@ -2086,14 +3334,36 @@ mod tests {
     #[test]
     fn account_match_dto_masks_phone() {
         use crate::device::AccountMatch;
-        assert_eq!(account_match_dto(&AccountMatch::Same), AccountMatchDto::Same);
-        assert_eq!(account_match_dto(&AccountMatch::Unknown), AccountMatchDto::Unknown);
-        let d = account_match_dto(&AccountMatch::Different { phone: "owner@example.com".into() });
-        assert_eq!(d, AccountMatchDto::Different { phone_masked: "ow***@example.com".into() });
+        assert_eq!(
+            account_match_dto(&AccountMatch::Same),
+            AccountMatchDto::Same
+        );
+        assert_eq!(
+            account_match_dto(&AccountMatch::Unknown),
+            AccountMatchDto::Unknown
+        );
+        let d = account_match_dto(&AccountMatch::Different {
+            phone: "owner@example.com".into(),
+        });
+        assert_eq!(
+            d,
+            AccountMatchDto::Different {
+                phone_masked: "ow***@example.com".into()
+            }
+        );
         let json = serde_json::to_string(&d).unwrap();
-        assert_eq!(json, r#"{"kind":"different","phone_masked":"ow***@example.com"}"#);
-        assert_eq!(serde_json::to_string(&AccountMatchDto::Same).unwrap(), r#"{"kind":"same"}"#);
-        assert_eq!(serde_json::to_string(&AccountMatchDto::Unknown).unwrap(), r#"{"kind":"unknown"}"#);
+        assert_eq!(
+            json,
+            r#"{"kind":"different","phone_masked":"ow***@example.com"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&AccountMatchDto::Same).unwrap(),
+            r#"{"kind":"same"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&AccountMatchDto::Unknown).unwrap(),
+            r#"{"kind":"unknown"}"#
+        );
     }
 
     #[test]
@@ -2101,13 +3371,18 @@ mod tests {
         let mut a = inst("com.example.a", "1.0", Some(1));
         a.purchaser = Some("owner@example.com".into());
         let json = serde_json::to_string(&a).unwrap();
-        assert!(!json.contains("owner@") && !json.contains("purchaser"), "{json}");
+        assert!(
+            !json.contains("owner@") && !json.contains("purchaser"),
+            "{json}"
+        );
     }
 
     #[test]
     fn prefill_only_for_different() {
         use crate::device::AccountMatch;
-        let d = AccountMatch::Different { phone: "owner@example.com".into() };
+        let d = AccountMatch::Different {
+            phone: "owner@example.com".into(),
+        };
         assert_eq!(login_prefill(Some(&d)), Some("owner@example.com".into()));
         assert_eq!(login_prefill(Some(&AccountMatch::Same)), None);
         assert_eq!(login_prefill(Some(&AccountMatch::Unknown)), None);
@@ -2116,7 +3391,11 @@ mod tests {
 
     #[test]
     fn no_probe_during_install() {
-        let mut jobs: HashMap<i64, JobState> = [(1, JobState::Downloading { bytes: 1 }), (2, JobState::Installed)].into();
+        let mut jobs: HashMap<i64, JobState> = [
+            (1, JobState::Downloading { bytes: 1 }),
+            (2, JobState::Installed),
+        ]
+        .into();
         assert!(should_probe(&jobs));
         jobs.insert(3, JobState::Installing { percent: 40 });
         assert!(!should_probe(&jobs));
@@ -2126,36 +3405,82 @@ mod tests {
     #[test]
     fn poll_keeps_list_through_transient_errors() {
         let a = vec![ph("iPhone", "a")];
-        let blip = || Err(AppError::DeviceNotFound { drivers_missing: false });
+        let blip = || {
+            Err(AppError::DeviceNotFound {
+                drivers_missing: false,
+            })
+        };
         let o = after_poll(&a, 0, blip());
-        assert_eq!((o.phones.clone(), o.failures, o.error.clone()), (a.clone(), 1, None));
+        assert_eq!(
+            (o.phones.clone(), o.failures, o.error.clone()),
+            (a.clone(), 1, None)
+        );
         let o = after_poll(&a, 1, blip());
-        assert_eq!((o.phones.clone(), o.failures, o.error.clone()), (a.clone(), 2, None));
+        assert_eq!(
+            (o.phones.clone(), o.failures, o.error.clone()),
+            (a.clone(), 2, None)
+        );
         let o = after_poll(&a, 2, blip());
-        assert_eq!((o.phones, o.failures, o.error), (vec![], 3, Some(AppError::DeviceNotFound { drivers_missing: false })));
+        assert_eq!(
+            (o.phones, o.failures, o.error),
+            (
+                vec![],
+                3,
+                Some(AppError::DeviceNotFound {
+                    drivers_missing: false
+                })
+            )
+        );
         // явный пустой ответ usbmuxd — телефон вынули
-        assert_eq!(after_poll(&a, 1, Ok(vec![])), PollOutcome { phones: vec![], failures: 0, error: None });
-        assert_eq!(after_poll(&[], 2, Ok(a.clone())), PollOutcome { phones: a.clone(), failures: 0, error: None });
+        assert_eq!(
+            after_poll(&a, 1, Ok(vec![])),
+            PollOutcome {
+                phones: vec![],
+                failures: 0,
+                error: None
+            }
+        );
+        assert_eq!(
+            after_poll(&[], 2, Ok(a.clone())),
+            PollOutcome {
+                phones: a.clone(),
+                failures: 0,
+                error: None
+            }
+        );
         // «Доверять» показываем сразу
         assert_eq!(
             after_poll(&a, 0, Err(AppError::DeviceNotTrusted)),
-            PollOutcome { phones: vec![], failures: 0, error: Some(AppError::DeviceNotTrusted) }
+            PollOutcome {
+                phones: vec![],
+                failures: 0,
+                error: Some(AppError::DeviceNotTrusted)
+            }
         );
     }
-
 
     #[test]
     fn phone_dtos_mark_target() {
         let d = phone_dtos(&[ph("iPhone", "a"), ph("iPad", "p")], Some("p"));
-        assert_eq!(d.iter().map(|p| p.target).collect::<Vec<_>>(), [false, true]);
-        assert!(phone_dtos(&[ph("iPhone", "a")], None).iter().all(|p| !p.target));
+        assert_eq!(
+            d.iter().map(|p| p.target).collect::<Vec<_>>(),
+            [false, true]
+        );
+        assert!(
+            phone_dtos(&[ph("iPhone", "a")], None)
+                .iter()
+                .all(|p| !p.target)
+        );
     }
 
     #[test]
     fn code_normalized() {
         assert_eq!(normalize_code(None), None);
         assert_eq!(normalize_code(Some("  ".into())), None);
-        assert_eq!(normalize_code(Some(" 123456 ".into())), Some("123456".into()));
+        assert_eq!(
+            normalize_code(Some(" 123456 ".into())),
+            Some("123456".into())
+        );
     }
     fn copy_info(purchaser: Option<&str>, family: &[u8]) -> crate::library::CopyInfo {
         crate::library::CopyInfo {
@@ -2177,7 +3502,10 @@ mod tests {
         assert!(d.ipad_only);
         let json = serde_json::to_string(&d).unwrap();
         assert!(!json.contains("vasya.pupkin@"), "{json}");
-        assert!(json.contains("\"path\":\"/lib/me@example.com/1_com.example.a_1.0.ipa\""), "{json}");
+        assert!(
+            json.contains("\"path\":\"/lib/me@example.com/1_com.example.a_1.0.ipa\""),
+            "{json}"
+        );
         let d = copy_dto(&copy_info(None, &[1, 2]));
         assert_eq!((d.purchaser_masked, d.ipad_only), (None, false));
     }
@@ -2202,13 +3530,25 @@ mod tests {
         jobs.insert(5, JobState::Installing { percent: 10 });
         assert!(!downloads_running(&jobs, &downloads));
         // скачивание в очереди и идущее
-        for (id, st) in [(1, JobState::Queued), (2, JobState::Downloading { bytes: 9 })] {
+        for (id, st) in [
+            (1, JobState::Queued),
+            (2, JobState::Downloading { bytes: 9 }),
+        ] {
             downloads.insert(id);
             jobs.insert(id, st);
         }
         assert!(downloads_running(&jobs, &downloads));
         // скачалось — дальше установка, уже не скачивание
-        for (id, st) in [(1, JobState::Saved { path: "/a".into() }), (2, JobState::Failed { error: AppError::NotPurchased, saved: None })] {
+        for (id, st) in [
+            (1, JobState::Saved { path: "/a".into() }),
+            (
+                2,
+                JobState::Failed {
+                    error: AppError::NotPurchased,
+                    saved: None,
+                },
+            ),
+        ] {
             track_download(&mut downloads, id, &st);
             jobs.insert(id, st);
         }
@@ -2229,13 +3569,44 @@ mod tests {
         downloads.insert(1);
         jobs.insert(-2, JobState::Installing { percent: 50 });
         let err = Err(AppError::DownloadsRunning);
-        assert_eq!(switch_guard(Some("me@example.com"), "other@example.com", &jobs, &downloads), err);
-        assert_eq!(switch_guard(None, "other@example.com", &jobs, &downloads), err, "вход ipatool всё равно сменится");
-        assert_eq!(switch_guard(Some("me@example.com"), " ME@example.com", &jobs, &downloads), Ok(()), "тот же аккаунт");
+        assert_eq!(
+            switch_guard(
+                Some("me@example.com"),
+                "other@example.com",
+                &jobs,
+                &downloads
+            ),
+            err
+        );
+        assert_eq!(
+            switch_guard(None, "other@example.com", &jobs, &downloads),
+            err,
+            "вход ipatool всё равно сменится"
+        );
+        assert_eq!(
+            switch_guard(Some("me@example.com"), " ME@example.com", &jobs, &downloads),
+            Ok(()),
+            "тот же аккаунт"
+        );
         downloads.clear();
-        assert_eq!(switch_guard(Some("me@example.com"), "other@example.com", &jobs, &downloads), Ok(()), "установки не мешают");
-        assert_eq!(UiError::from(AppError::DownloadsRunning).text, "Дождитесь окончания скачивания");
-        assert_eq!(UiError::from(AppError::DownloadsRunning).code, "downloads_running");
+        assert_eq!(
+            switch_guard(
+                Some("me@example.com"),
+                "other@example.com",
+                &jobs,
+                &downloads
+            ),
+            Ok(()),
+            "установки не мешают"
+        );
+        assert_eq!(
+            UiError::from(AppError::DownloadsRunning).text,
+            "Дождитесь окончания скачивания"
+        );
+        assert_eq!(
+            UiError::from(AppError::DownloadsRunning).code,
+            "downloads_running"
+        );
     }
 
     #[test]
@@ -2250,73 +3621,180 @@ mod tests {
     #[test]
     fn copy_jobs_always_retry_as_install() {
         let p = PathBuf::from("/lib/x.ipa");
-        let failed_no_copy = JobState::Failed { error: AppError::DeviceLocked, saved: None };
-        assert_eq!(copy_retry(Some(&failed_no_copy), &p), RetryAction::Install(p.clone()), "никогда не скачивание");
+        let failed_no_copy = JobState::Failed {
+            error: AppError::DeviceLocked,
+            saved: None,
+        };
+        assert_eq!(
+            copy_retry(Some(&failed_no_copy), &p),
+            RetryAction::Install(p.clone()),
+            "никогда не скачивание"
+        );
         assert_eq!(copy_retry(None, &p), RetryAction::Install(p.clone()));
-        assert_eq!(copy_retry(Some(&JobState::Installed), &p), RetryAction::Install(p.clone()));
-        assert_eq!(copy_retry(Some(&JobState::Installing { percent: 3 }), &p), RetryAction::Nothing);
-        assert_eq!(copy_retry(Some(&JobState::Queued), &p), RetryAction::Nothing);
+        assert_eq!(
+            copy_retry(Some(&JobState::Installed), &p),
+            RetryAction::Install(p.clone())
+        );
+        assert_eq!(
+            copy_retry(Some(&JobState::Installing { percent: 3 }), &p),
+            RetryAction::Nothing
+        );
+        assert_eq!(
+            copy_retry(Some(&JobState::Queued), &p),
+            RetryAction::Nothing
+        );
     }
 
     #[test]
     fn account_changed_only_from_one_login_to_another() {
-        assert!(account_changed(Some("me@example.com"), Some("other@example.com")));
-        assert!(!account_changed(Some("me@example.com"), Some(" ME@example.com")));
-        assert!(!account_changed(None, Some("me@example.com")), "без входа ждут только копии — их не трогаем");
+        assert!(account_changed(
+            Some("me@example.com"),
+            Some("other@example.com")
+        ));
+        assert!(!account_changed(
+            Some("me@example.com"),
+            Some(" ME@example.com")
+        ));
+        assert!(
+            !account_changed(None, Some("me@example.com")),
+            "без входа ждут только копии — их не трогаем"
+        );
         assert!(account_changed(Some("me@example.com"), None), "вход пропал");
         assert!(!account_changed(None, None));
     }
 
     #[test]
     fn copy_match_compares_purchaser_with_phone() {
-        assert_eq!(copy_match(Some("me@example.com"), Some("ME@example.com")), AccountMatch::Same);
+        assert_eq!(
+            copy_match(Some("me@example.com"), Some("ME@example.com")),
+            AccountMatch::Same
+        );
         assert_eq!(
             copy_match(Some("phone@example.com"), Some("me@example.com")),
-            AccountMatch::Different { phone: "phone@example.com".into() }
+            AccountMatch::Different {
+                phone: "phone@example.com".into()
+            }
         );
-        assert_eq!(copy_match(None, Some("me@example.com")), AccountMatch::Unknown);
-        assert_eq!(copy_match(Some("me@example.com"), None), AccountMatch::Unknown);
+        assert_eq!(
+            copy_match(None, Some("me@example.com")),
+            AccountMatch::Unknown
+        );
+        assert_eq!(
+            copy_match(Some("me@example.com"), None),
+            AccountMatch::Unknown
+        );
     }
 
     #[test]
     fn use_account_dto_prefills_only_when_not_restored() {
         use crate::accounts::UseOutcome;
         use crate::ipatool::session::Account;
-        let acc = Account { email: "me@example.com".into(), name: "Me".into() };
-        let ok = use_account_dto(UseOutcome { restored: true, account: Some(acc.clone()), ..Default::default() }, "me@example.com");
-        assert_eq!(ok, UseAccountDto { restored: true, account: Some(acc), prefill: None, dropped: vec![], error: None, can_skip_save: false });
+        let acc = Account {
+            email: "me@example.com".into(),
+            name: "Me".into(),
+        };
+        let ok = use_account_dto(
+            UseOutcome {
+                restored: true,
+                account: Some(acc.clone()),
+                ..Default::default()
+            },
+            "me@example.com",
+        );
+        assert_eq!(
+            ok,
+            UseAccountDto {
+                restored: true,
+                account: Some(acc),
+                prefill: None,
+                dropped: vec![],
+                error: None,
+                can_skip_save: false
+            }
+        );
         let no = use_account_dto(UseOutcome::default(), " other@example.com ");
-        assert_eq!(no, UseAccountDto { restored: false, account: None, prefill: Some("other@example.com".into()), dropped: vec![], error: None, can_skip_save: false });
+        assert_eq!(
+            no,
+            UseAccountDto {
+                restored: false,
+                account: None,
+                prefill: Some("other@example.com".into()),
+                dropped: vec![],
+                error: None,
+                can_skip_save: false
+            }
+        );
         // не сохранили нынешний вход — остаёмся, без подстановки
-        let err = use_account_dto(UseOutcome { kept: true, error: Some(AppError::SaveSessionFailed), save_failed: true, ..Default::default() }, "other@example.com");
+        let err = use_account_dto(
+            UseOutcome {
+                kept: true,
+                error: Some(AppError::SaveSessionFailed),
+                save_failed: true,
+                ..Default::default()
+            },
+            "other@example.com",
+        );
         assert_eq!(err.prefill, None);
         assert!(err.can_skip_save);
-        let waiting = use_account_dto(UseOutcome { error: Some(AppError::KeychainWaiting), unsettled: true, ..Default::default() }, "other@example.com");
-        assert!(!waiting.can_skip_save, "повисла запись снимка, не сохранение — «без сохранения» не поможет");
+        let waiting = use_account_dto(
+            UseOutcome {
+                error: Some(AppError::KeychainWaiting),
+                unsettled: true,
+                ..Default::default()
+            },
+            "other@example.com",
+        );
+        assert!(
+            !waiting.can_skip_save,
+            "повисла запись снимка, не сохранение — «без сохранения» не поможет"
+        );
     }
 
     #[test]
     fn other_purchaser_is_case_insensitive_trimmed_and_masked() {
-        assert_eq!(other_purchaser(Some(" User@Example.COM "), Some("user@example.com")), None);
-        assert_eq!(other_purchaser(Some("other@example.com"), Some("user@example.com")).as_deref(), Some("ot***@example.com"));
-        assert_eq!(other_purchaser(Some("  "), Some("user@example.com")), None, "пустой покупатель — неизвестен");
+        assert_eq!(
+            other_purchaser(Some(" User@Example.COM "), Some("user@example.com")),
+            None
+        );
+        assert_eq!(
+            other_purchaser(Some("other@example.com"), Some("user@example.com")).as_deref(),
+            Some("ot***@example.com")
+        );
+        assert_eq!(
+            other_purchaser(Some("  "), Some("user@example.com")),
+            None,
+            "пустой покупатель — неизвестен"
+        );
         assert_eq!(other_purchaser(None, Some("user@example.com")), None);
-        assert_eq!(other_purchaser(Some("other@example.com"), None), None, "без входа сравнивать не с чем");
+        assert_eq!(
+            other_purchaser(Some("other@example.com"), None),
+            None,
+            "без входа сравнивать не с чем"
+        );
     }
 
     #[test]
     fn foreign_phone_row_carries_only_the_mask() {
         let mut c = Ctx::new(vec![]);
         c.account = Some("user@example.com".into());
-        c.installed = Some(vec![bought_by("com.example.foreign", "3.0", 90, Some("other@example.com")), bought_by("com.example.mine", "1.0", 91, Some(" USER@example.com "))]);
+        c.installed = Some(vec![
+            bought_by("com.example.foreign", "3.0", 90, Some("other@example.com")),
+            bought_by("com.example.mine", "1.0", 91, Some(" USER@example.com ")),
+        ]);
         let d = purchase_rows(&c.get(), vec![], Some(&HashSet::new()));
         let foreign = d.rows.iter().find(|r| r.track_id == 90).unwrap();
         assert!(foreign.other_account);
-        assert_eq!(foreign.purchaser_masked.as_deref(), Some("ot***@example.com"));
+        assert_eq!(
+            foreign.purchaser_masked.as_deref(),
+            Some("ot***@example.com")
+        );
         let json = serde_json::to_string(foreign).unwrap();
         assert!(!json.contains("other@"), "{json}");
         let mine = d.rows.iter().find(|r| r.track_id == 91).unwrap();
-        assert_eq!((mine.other_account, mine.purchaser_masked.as_deref()), (false, None));
+        assert_eq!(
+            (mine.other_account, mine.purchaser_masked.as_deref()),
+            (false, None)
+        );
     }
 
     #[test]
@@ -2324,15 +3802,28 @@ mod tests {
         // источник — старый телефон, цель — новый: версия «на iPhone» и состояние по цели
         let mut c = Ctx::new(vec![]);
         c.installed = Some(vec![inst("com.example.both", "2.0", Some(61))]);
-        c.source = Some(vec![bought_by("com.example.gone", "1.0", 60, None), bought_by("com.example.both", "1.5", 61, None)]);
+        c.source = Some(vec![
+            bought_by("com.example.gone", "1.0", 60, None),
+            bought_by("com.example.both", "1.5", 61, None),
+        ]);
         c.latest = [(60, "1.1".to_string())].into();
         let d = purchase_rows(&c.get(), vec![], Some(&HashSet::new()));
         let phone: Vec<&RowDto> = d.rows.iter().filter(|r| r.source == "phone").collect();
         assert_eq!(phone.len(), 2);
         let gone = phone.iter().find(|r| r.track_id == 60).unwrap();
-        assert_eq!((gone.version.as_str(), gone.installed_version.as_deref(), gone.install_state), ("1.0", None, InstallState::NotInstalled));
+        assert_eq!(
+            (
+                gone.version.as_str(),
+                gone.installed_version.as_deref(),
+                gone.install_state
+            ),
+            ("1.0", None, InstallState::NotInstalled)
+        );
         let both = phone.iter().find(|r| r.track_id == 61).unwrap();
-        assert_eq!((both.version.as_str(), both.installed_version.as_deref()), ("1.5", Some("2.0")));
+        assert_eq!(
+            (both.version.as_str(), both.installed_version.as_deref()),
+            ("1.5", Some("2.0"))
+        );
         // без цели (без iPhone) группа строится по источнику
         c.installed = None;
         let d = purchase_rows(&c.get(), vec![], Some(&HashSet::new()));
@@ -2346,45 +3837,99 @@ mod tests {
     #[test]
     fn source_rows_apply_sizes() {
         let mut c = Ctx::new(vec![]);
-        c.source = Some(vec![bought_by("com.example.gone", "1.0", 60, None), bought_by("com.example.live", "1.0", 61, None)]);
+        c.source = Some(vec![
+            bought_by("com.example.gone", "1.0", 60, None),
+            bought_by("com.example.live", "1.0", 61, None),
+        ]);
         c.sizes = [(60, 5_000_000)].into();
         let rows = source_rows(&c.get(), &HashSet::new(), &[61].into());
-        assert_eq!(rows.rows.iter().map(|r| (r.track_id, r.size_bytes)).collect::<Vec<_>>(), [(60, Some(5_000_000))]);
+        assert_eq!(
+            rows.rows
+                .iter()
+                .map(|r| (r.track_id, r.size_bytes))
+                .collect::<Vec<_>>(),
+            [(60, Some(5_000_000))]
+        );
     }
 
     #[test]
     fn source_counts_per_phone() {
         let lists = vec![
-            ("NEW".to_string(), vec![inst("a", "1", Some(1)), inst("b", "1", Some(2))]),
-            ("OLD".to_string(), vec![inst("c", "1", Some(3)), inst("d", "1", Some(4)), inst("e", "1", None)]),
+            (
+                "NEW".to_string(),
+                vec![inst("a", "1", Some(1)), inst("b", "1", Some(2))],
+            ),
+            (
+                "OLD".to_string(),
+                vec![
+                    inst("c", "1", Some(3)),
+                    inst("d", "1", Some(4)),
+                    inst("e", "1", None),
+                ],
+            ),
         ];
         // 1 — в каталоге, 2 и 4 — есть в магазине RU
         let counts = source_counts(&lists, &[1].into(), &[2, 4].into());
-        assert_eq!(counts, [("NEW".to_string(), 0), ("OLD".to_string(), 1)].into());
+        assert_eq!(
+            counts,
+            [("NEW".to_string(), 0), ("OLD".to_string(), 1)].into()
+        );
     }
 
     #[test]
     fn source_default_target_first_if_it_has_candidates() {
         let phones = ["NEW".to_string(), "OLD".to_string(), "PAD".to_string()];
-        let counts = |n: usize, o: usize, p: usize| -> HashMap<String, usize> { [("NEW".into(), n), ("OLD".into(), o), ("PAD".into(), p)].into() };
-        assert_eq!(default_source(&phones, Some("NEW"), &counts(2, 5, 0)).as_deref(), Some("NEW"));
-        assert_eq!(default_source(&phones, Some("NEW"), &counts(0, 5, 0)).as_deref(), Some("OLD"));
+        let counts = |n: usize, o: usize, p: usize| -> HashMap<String, usize> {
+            [("NEW".into(), n), ("OLD".into(), o), ("PAD".into(), p)].into()
+        };
+        assert_eq!(
+            default_source(&phones, Some("NEW"), &counts(2, 5, 0)).as_deref(),
+            Some("NEW")
+        );
+        assert_eq!(
+            default_source(&phones, Some("NEW"), &counts(0, 5, 0)).as_deref(),
+            Some("OLD")
+        );
         // у цели пусто — первый другой с кандидатами, а нет таких — просто первый другой
-        assert_eq!(default_source(&phones, Some("NEW"), &counts(0, 0, 3)).as_deref(), Some("PAD"));
-        assert_eq!(default_source(&phones, Some("NEW"), &counts(0, 0, 0)).as_deref(), Some("OLD"));
-        assert_eq!(default_source(&phones[..1], Some("NEW"), &counts(0, 0, 0)).as_deref(), Some("NEW"));
+        assert_eq!(
+            default_source(&phones, Some("NEW"), &counts(0, 0, 3)).as_deref(),
+            Some("PAD")
+        );
+        assert_eq!(
+            default_source(&phones, Some("NEW"), &counts(0, 0, 0)).as_deref(),
+            Some("OLD")
+        );
+        assert_eq!(
+            default_source(&phones[..1], Some("NEW"), &counts(0, 0, 0)).as_deref(),
+            Some("NEW")
+        );
         // цель не выбрана или отключена — первый подключённый
-        assert_eq!(default_source(&phones, None, &counts(0, 0, 0)).as_deref(), Some("NEW"));
-        assert_eq!(default_source(&phones[1..], Some("NEW"), &HashMap::new()).as_deref(), Some("OLD"));
+        assert_eq!(
+            default_source(&phones, None, &counts(0, 0, 0)).as_deref(),
+            Some("NEW")
+        );
+        assert_eq!(
+            default_source(&phones[1..], Some("NEW"), &HashMap::new()).as_deref(),
+            Some("OLD")
+        );
         assert_eq!(default_source(&[], Some("NEW"), &HashMap::new()), None);
     }
 
     #[test]
     fn source_choice_wins_while_connected() {
         let phones = ["NEW".to_string(), "OLD".to_string()];
-        assert_eq!(resolve_source(Some("OLD"), &phones, Some("NEW".into())).as_deref(), Some("OLD"));
-        assert_eq!(resolve_source(Some("GONE"), &phones, Some("NEW".into())).as_deref(), Some("NEW"));
-        assert_eq!(resolve_source(None, &phones, Some("NEW".into())).as_deref(), Some("NEW"));
+        assert_eq!(
+            resolve_source(Some("OLD"), &phones, Some("NEW".into())).as_deref(),
+            Some("OLD")
+        );
+        assert_eq!(
+            resolve_source(Some("GONE"), &phones, Some("NEW".into())).as_deref(),
+            Some("NEW")
+        );
+        assert_eq!(
+            resolve_source(None, &phones, Some("NEW".into())).as_deref(),
+            Some("NEW")
+        );
     }
 
     fn decode(s: &str) -> String {
@@ -2406,18 +3951,46 @@ mod tests {
     #[test]
     fn report_url_has_only_app_fields() {
         let url = report_url(1234567890, "Сбер Онлайн & Ко", "15.2.1", "ru.example.app");
-        assert!(url.starts_with(REPORT_PREFIX) && is_report_url(&url), "{url}");
+        assert!(
+            url.starts_with(REPORT_PREFIX) && is_report_url(&url),
+            "{url}"
+        );
         let query = &url[REPORT_PREFIX.len()..];
-        let params: Vec<(&str, String)> = query.split('&').map(|kv| kv.split_once('=').map(|(k, v)| (k, decode(v))).unwrap()).collect();
-        assert_eq!(params.iter().map(|(k, _)| *k).collect::<Vec<_>>(), ["title", "body"]);
+        let params: Vec<(&str, String)> = query
+            .split('&')
+            .map(|kv| kv.split_once('=').map(|(k, v)| (k, decode(v))).unwrap())
+            .collect();
+        assert_eq!(
+            params.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            ["title", "body"]
+        );
         let (title, body) = (&params[0].1, &params[1].1);
-        assert!(title.contains("Сбер Онлайн & Ко") && title.contains("1234567890"), "{title}");
-        for part in ["1234567890", "Сбер Онлайн & Ко", "15.2.1", "ru.example.app", "https://apps.apple.com/ru/app/id1234567890"] {
+        assert!(
+            title.contains("Сбер Онлайн & Ко") && title.contains("1234567890"),
+            "{title}"
+        );
+        for part in [
+            "1234567890",
+            "Сбер Онлайн & Ко",
+            "15.2.1",
+            "ru.example.app",
+            "https://apps.apple.com/ru/app/id1234567890",
+        ] {
             assert!(body.contains(part), "{part} в {body}");
         }
-        assert!(!body.contains('@') && !body.to_lowercase().contains("apple id") && !body.contains("udid"), "{body}");
+        assert!(
+            !body.contains('@')
+                && !body.to_lowercase().contains("apple id")
+                && !body.contains("udid"),
+            "{body}"
+        );
         // всё, кроме безопасных символов, закодировано: ни пробелов, ни & внутри значений
-        assert!(query.chars().all(|c| c.is_ascii_alphanumeric() || "-_.~%=&".contains(c)), "{query}");
+        assert!(
+            query
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.~%=&".contains(c)),
+            "{query}"
+        );
         assert_eq!(query.matches('&').count(), 1);
     }
 
@@ -2425,14 +3998,22 @@ mod tests {
     fn report_url_cleans_name() {
         let long = "Я".repeat(300);
         let url = report_url(1, &format!(" {long}\n\u{7}x "), "", "");
-        let title = decode(url[REPORT_PREFIX.len()..].split('&').next().unwrap().trim_start_matches("title="));
+        let title = decode(
+            url[REPORT_PREFIX.len()..]
+                .split('&')
+                .next()
+                .unwrap()
+                .trim_start_matches("title="),
+        );
         assert!(!title.contains('\n') && !title.contains('\u{7}'), "{title}");
         assert!(title.chars().count() < 200, "{}", title.chars().count());
     }
 
     #[test]
     fn report_url_check_is_strict() {
-        assert!(is_report_url("https://github.com/Jkaotlic/app-restore/issues/new?title=a&body=b"));
+        assert!(is_report_url(
+            "https://github.com/Jkaotlic/app-restore/issues/new?title=a&body=b"
+        ));
         for bad in [
             "https://github.com/Jkaotlic/app-restore/issues/new",
             "https://github.com/Jkaotlic/app-restore/issues/newx?title=a",
@@ -2457,7 +4038,12 @@ mod tests {
         let mut c = Ctx::new(vec![]);
         c.source = Some(vec![bought_by("com.example.gone", "1.0", 60, None)]);
         c.source_udid = Some("OLD".into());
-        assert_eq!(purchase_rows(&c.get(), vec![], Some(&HashSet::new())).source_udid.as_deref(), Some("OLD"));
+        assert_eq!(
+            purchase_rows(&c.get(), vec![], Some(&HashSet::new()))
+                .source_udid
+                .as_deref(),
+            Some("OLD")
+        );
         let d = source_rows(&c.get(), &HashSet::new(), &HashSet::new());
         assert_eq!((d.source_udid.as_deref(), d.rows.len()), (Some("OLD"), 1));
         // каталог без группы — без источника
@@ -2467,9 +4053,15 @@ mod tests {
     #[test]
     fn one_read_refreshes_the_target_cache_too() {
         let apps = vec![inst("com.example.new", "2.0", Some(60))];
-        let mut cache = Some(("NEW".to_string(), vec![inst("com.example.old", "1.0", Some(60))]));
+        let mut cache = Some((
+            "NEW".to_string(),
+            vec![inst("com.example.old", "1.0", Some(60))],
+        ));
         refresh_target(&mut cache, "NEW", &apps);
-        assert_eq!(cache.as_ref().map(|(u, a)| (u.as_str(), a.clone())), Some(("NEW", apps.clone())));
+        assert_eq!(
+            cache.as_ref().map(|(u, a)| (u.as_str(), a.clone())),
+            Some(("NEW", apps.clone()))
+        );
         // другой телефон и «без телефона» цель не трогают
         refresh_target(&mut cache, "OLD", &[]);
         assert_eq!(cache.as_ref().map(|(_, a)| a.len()), Some(1));
@@ -2479,7 +4071,16 @@ mod tests {
     }
 
     fn store_app(id: i64, name: &str) -> crate::lookup::StoreApp {
-        crate::lookup::StoreApp { track_id: id, name: name.into(), bundle_id: format!("com.example.s{id}"), version: "2.0".into(), size: Some(1000), ipad_only: false, seller: String::new(), min_os: None }
+        crate::lookup::StoreApp {
+            track_id: id,
+            name: name.into(),
+            bundle_id: format!("com.example.s{id}"),
+            version: "2.0".into(),
+            size: Some(1000),
+            ipad_only: false,
+            seller: String::new(),
+            min_os: None,
+        }
     }
 
     /// Живой Search API: `cargo test live_search -- --ignored --nocapture`.
@@ -2491,7 +4092,14 @@ mod tests {
             let all = crate::lookup::search(&f, term).await.unwrap();
             let kept = relevant(all.clone(), term);
             println!("{term}: {} из {}", kept.len(), all.len());
-            println!("  отброшено: {}", all.iter().filter(|a| !kept.contains(a)).map(|a| a.name.as_str()).collect::<Vec<_>>().join("; "));
+            println!(
+                "  отброшено: {}",
+                all.iter()
+                    .filter(|a| !kept.contains(a))
+                    .map(|a| a.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
             for a in &kept {
                 println!("  {} | {} | {}", a.track_id, a.name, a.seller);
             }
@@ -2500,14 +4108,30 @@ mod tests {
 
     #[test]
     fn relevant_keeps_name_or_seller_matches_only() {
-        let body = std::fs::read_to_string(format!("{}/tests/fixtures/lookup/search-synthetic.json", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let body = std::fs::read_to_string(format!(
+            "{}/tests/fixtures/lookup/search-synthetic.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
         let found = crate::lookup::parse_search_for_tests(&body);
-        let ids = |term: &str| relevant(found.clone(), term).iter().map(|a| a.track_id).collect::<Vec<_>>();
+        let ids = |term: &str| {
+            relevant(found.clone(), term)
+                .iter()
+                .map(|a| a.track_id)
+                .collect::<Vec<_>>()
+        };
         // «Посторонний» Search API тоже вернул бы — его нет ни в имени, ни в продавце
         assert_eq!(ids(" ПРИМЕР "), [1000000001, 1000000002, 1000000003]);
-        assert_eq!(ids("example  llc"), [1000000001], "по продавцу, пробелы схлопнуты");
+        assert_eq!(
+            ids("example  llc"),
+            [1000000001],
+            "по продавцу, пробелы схлопнуты"
+        );
         assert_eq!(ids("пример   банк"), [1000000001]);
-        let yo = crate::lookup::StoreApp { name: "Ёлка".into(), ..found[0].clone() };
+        let yo = crate::lookup::StoreApp {
+            name: "Ёлка".into(),
+            ..found[0].clone()
+        };
         assert_eq!(relevant(vec![yo], "елк").len(), 1, "ё = е");
         assert!(relevant(found, "нет такого").is_empty());
     }
@@ -2524,7 +4148,9 @@ mod tests {
             seller: seller.into(),
             min_os: None,
         };
-        let hit = |name: &str, seller: &str, term: &str| !relevant(vec![app(name, seller)], term).is_empty();
+        let hit = |name: &str, seller: &str, term: &str| {
+            !relevant(vec![app(name, seller)], term).is_empty()
+        };
         // слова по отдельности, дефис — как пробел
         assert!(hit("СберБанк Онлайн", "", "сбер онлайн"));
         assert!(hit("Т-Банк: кэшбэк", "", "т банк"));
@@ -2535,6 +4161,13 @@ mod tests {
         assert!(hit("Telegram Messenger", "Telegram FZ-LLC", "телеграм"));
         assert!(hit("Тинькофф Инвестиции", "", "tinkoff"));
         assert!(hit("Yandex Maps", "", "яндекс"));
+        // слитное написание и раскладка QWERTY -> ЙЦУКЕН
+        assert!(hit("Т-Банк: кэшбэк", "", "тбанк"));
+        assert!(hit("Т-Банк: кэшбэк", "", "tbank"));
+        assert!(hit("Альфа-Банк Мобайл Плюс", "", "альфабанк"));
+        assert!(hit("СберБанк Онлайн", "", "c,th"));
+        assert!(hit("Альфа-Банк", "", "fkmaf"));
+        assert!(hit("ВТБ Онлайн", "", "dn,"));
         // прежнее поведение
         assert!(hit("СберБанк Онлайн", "", "банк"));
         assert!(!hit("Telegram Messenger", "Telegram FZ-LLC", "сбер"));
@@ -2545,7 +4178,10 @@ mod tests {
     fn store_taken_is_catalog_copies_screen_rows_and_source_phone() {
         let mut c = Ctx::new(vec![removed(900, "Сбер")]);
         c.saved = vec![saved(5, "/x/5.ipa")];
-        c.source = Some(vec![inst("com.example.p", "1", Some(7)), inst("com.example.noid", "1", None)]);
+        c.source = Some(vec![
+            inst("com.example.p", "1", Some(7)),
+            inst("com.example.noid", "1", None),
+        ]);
         let got = store_taken(&c.get(), Some(&[1, 2].into()));
         assert_eq!(got, [900, 5, 7, 1, 2].into());
         // покупки ещё не загружены: что есть
@@ -2558,16 +4194,49 @@ mod tests {
         c.owned = [(11, true), (12, false)].into();
         c.latest = [(11, "2.1".to_string())].into();
         c.installed = Some(vec![inst("com.example.s11", "1.9", Some(11))]);
-        let found = vec![store_app(10, "Взято"), store_app(11, "Есть"), store_app(12, "Нет"), store_app(11, "Повтор"), store_app(13, "Новое")];
+        let found = vec![
+            store_app(10, "Взято"),
+            store_app(11, "Есть"),
+            store_app(12, "Нет"),
+            store_app(11, "Повтор"),
+            store_app(13, "Новое"),
+        ];
         let rows = store_rows(found, &[10].into(), &c.get());
-        let got: Vec<_> = rows.iter().map(|r| (r.track_id, r.name.as_str(), r.source, r.owned)).collect();
-        assert_eq!(got, [(11, "Есть", "store", Some(true)), (12, "Нет", "store", Some(false)), (13, "Новое", "store", None)]);
+        let got: Vec<_> = rows
+            .iter()
+            .map(|r| (r.track_id, r.name.as_str(), r.source, r.owned))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (11, "Есть", "store", Some(true)),
+                (12, "Нет", "store", Some(false)),
+                (13, "Новое", "store", None)
+            ]
+        );
         let r = &rows[0];
-        assert_eq!((r.installed_version.as_deref(), r.available_version.as_deref(), r.install_state), (Some("1.9"), Some("2.1"), InstallState::UpdateAvailable));
-        assert_eq!((r.size_bytes, r.removed_from_ru, r.bundle_id.as_str()), (Some(1000), false, "com.example.s11"));
+        assert_eq!(
+            (
+                r.installed_version.as_deref(),
+                r.available_version.as_deref(),
+                r.install_state
+            ),
+            (Some("1.9"), Some("2.1"), InstallState::UpdateAvailable)
+        );
+        assert_eq!(
+            (r.size_bytes, r.removed_from_ru, r.bundle_id.as_str()),
+            (Some(1000), false, "com.example.s11")
+        );
         // версия из магазина, пока своей проверки не было
         assert_eq!(rows[2].available_version.as_deref(), Some("2.0"));
-        let pad = store_rows(vec![crate::lookup::StoreApp { ipad_only: true, ..store_app(14, "iPad") }], &HashSet::new(), &c.get());
+        let pad = store_rows(
+            vec![crate::lookup::StoreApp {
+                ipad_only: true,
+                ..store_app(14, "iPad")
+            }],
+            &HashSet::new(),
+            &c.get(),
+        );
         assert!(pad[0].ipad_only);
     }
 }

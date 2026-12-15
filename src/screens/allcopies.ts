@@ -1,6 +1,6 @@
 // «Все копии»: любая ipa из «Мои приложения» (всех Apple ID) или выбранный файл — на любой
 // подключённый телефон. Работает без входа. Диалог и файлы — только в Rust.
-import { asUiError, call, go, refreshSidebar, register, safe, state, type Job } from "../app";
+import { asUiError, call, currentScreen, go, refreshSidebar, register, safe, state, type Job } from "../app";
 import { copyInstallButton, copyNotes, copyPhone, copyRow, copyWarning, groupCopies, markCopyPhone } from "../copies";
 import { dropMessages, mergePending, pendingNote } from "../drop";
 import { h } from "../dom";
@@ -9,6 +9,12 @@ import { jobView, errorText } from "../labels";
 import type { AccountMatchDto, CopyDto, DropDto } from "../types";
 import { appIcon } from "./choose";
 import { jobRow, phoneStatus, refreshPhones, retryJobVisible } from "./phone";
+
+/** Ключ задания каждой копии живёт между mount'ами: активная установка остаётся заблокированной
+ * после ухода и возврата, а также если ответ `install_copy` пришёл уже на другом экране. */
+const copyJobs = new Map<string, number>();
+/** `install_copy` ещё не ответил: блокировка тоже живёт между mount'ами и привязана к пути. */
+const pendingCopies = new Set<string>();
 
 register("copies", () => {
   let copies: CopyDto[] | null = null;
@@ -20,6 +26,7 @@ register("copies", () => {
   let match: { key: string; m: AccountMatchDto } | null = null;
   /** Задания, запущенные с этого экрана. */
   const mine: number[] = [];
+  let installBusy = false;
 
   const list = h("div", { class: "scroll" });
   const msg = h("p", { class: "error", attrs: { role: "alert", "aria-live": "polite" } });
@@ -139,23 +146,39 @@ register("copies", () => {
     void checkMatch();
   }
 
+  function copyJobActive(c: CopyDto | null): boolean {
+    if (!c) return false;
+    const id = copyJobs.get(c.path);
+    if (id === undefined) return false;
+    const kind = state.jobs.get(id)?.state.kind;
+    return kind === "queued" || kind === "installing";
+  }
+
   async function install(): Promise<void> {
     const c = current();
     const t = targetPhone();
-    if (!c || !t || copyInstallButton(c, t).disabled) return;
+    if (!c || !t || installBusy || pendingCopies.has(c.path) || copyJobActive(c) || copyInstallButton(c, t).disabled) return;
     say(null);
-    installBtn.disabled = true;
+    pendingCopies.add(c.path);
+    installBusy = true;
+    renderAction();
     try {
       const id = await call<number>("install_copy", { path: c.path, udid: t.udid });
       const job: Job = { track_id: id, name: c.name, row: copyRow(c), state: { kind: "queued" }, fromSaved: null };
+      copyJobs.set(c.path, id);
       // события, пришедшие до ответа install_copy (быстрый отказ телефона), не теряются
       jobInbox.register(state.jobs, job);
       if (!mine.includes(id)) mine.push(id);
       renderJobs();
     } catch (e) {
       say(errorText(asUiError(e)));
+    } finally {
+      pendingCopies.delete(c.path);
+      installBusy = false;
+      // Ответ может прийти после remount: обновляем именно текущий экран, а не только старый DOM.
+      if (state.screen === "copies") currentScreen()?.onJob?.();
+      else renderAction();
     }
-    renderAction();
   }
 
   function rowEl(c: CopyDto): HTMLElement {
@@ -191,7 +214,7 @@ register("copies", () => {
     const c = current();
     const b = copyInstallButton(c, targetPhone());
     installBtn.textContent = b.text;
-    installBtn.disabled = b.disabled;
+    installBtn.disabled = b.disabled || installBusy || (c !== null && pendingCopies.has(c.path)) || copyJobActive(c);
     const key = pairKey();
     const text = c && key && match?.key === key ? copyWarning(c, match.m) : null;
     warning.replaceChildren(...(text ? [h("div", { class: "banner" }, h("span", { text }))] : []));
@@ -228,5 +251,13 @@ register("copies", () => {
     jobsBox,
     h("div", { class: "push" }, installBtn, back),
   );
-  return { el, onJob: renderJobs, onPhones, onDrop };
+  return {
+    el,
+    onJob: () => {
+      renderJobs();
+      renderAction();
+    },
+    onPhones,
+    onDrop,
+  };
 });

@@ -1,17 +1,23 @@
 // Строки экрана «Выбор»: группы, поиск, проверка покупок. Чистые функции, без DOM.
-import type { OwnedEvent, PhoneDto, RowDto, SweepDto, UiError } from "./types";
+import type { OwnedEvent, PhoneDto, RowDto, RowSource, SweepDto, UiError } from "./types";
 import { downloadOnlyNote, tooOldNote, type ChosenVersion } from "./versions";
 
-/** `gone` — Apple больше не отдаёт приложение (`app_gone`): окончательный ответ, как «нет». */
-export type OwnedState = { kind: "checking" } | { kind: "yes" } | { kind: "no" } | { kind: "gone" } | { kind: "error"; error: UiError };
+/** `idle` — ещё не проверяли; `gone` — Apple больше не отдаёт приложение (`app_gone`). */
+export type OwnedState =
+  | { kind: "idle" }
+  | { kind: "checking" }
+  | { kind: "yes" }
+  | { kind: "no" }
+  | { kind: "gone" }
+  | { kind: "error"; error: UiError };
 export type OwnedMap = Map<number, OwnedState>;
 
 /** После этих ошибок Rust прекращает `check_owned` (см. `stops_owned_check`):
  * вход мёртв, аккаунт закрыт, Apple сменил вход, нет сети, Apple не отвечает на вход,
- * аккаунт требует действия. */
+ * аккаунт требует действия, повторы 429/5xx исчерпаны. */
 const STOPS_CHECK = new Set([
   "not_logged_in", "account_disabled", "apple_changed_login",
-  "connection_failed", "apple_auth_rejected", "account_action_required",
+  "connection_failed", "apple_auth_rejected", "account_action_required", "apple_unavailable",
 ]);
 
 const isFirstGroup = (r: RowDto) => r.source === "removed" || r.source === "link";
@@ -42,13 +48,84 @@ function hasWords(hay: string, query: string): boolean {
   return query.split(" ").every((w) => ([...w].length >= 3 ? hay.includes(w) : words.some((h) => h.startsWith(w))));
 }
 
-/** Совпадение по словам: как есть или транслитом. Правило то же, что `search_matches` в Rust
- * (спека 2026-11-05-search-by-words). Пустой запрос совпадает со всем. */
+const EN_TO_RU: Record<string, string> = {
+  q: "й", w: "ц", e: "у", r: "к", t: "е", y: "н", u: "г", i: "ш", o: "щ", p: "з", "[": "х", "]": "ъ",
+  a: "ф", s: "ы", d: "в", f: "а", g: "п", h: "р", j: "о", k: "л", l: "д", ";": "ж", "'": "э",
+  z: "я", x: "ч", c: "с", v: "м", b: "и", n: "т", m: "ь", ",": "б", ".": "ю", "`": "ё",
+};
+
+/** Перевод ошибочной английской раскладки QWERTY → ЙЦУКЕН. */
+export function switchEnToRu(s: string): string {
+  return [...s].map((c) => EN_TO_RU[c] ?? c).join("");
+}
+
+function baseMatch(h: string, ht: string, q: string): boolean {
+  if (!q) return true;
+  const qt = translit(q);
+  if (hasWords(h, q) || hasWords(ht, qt)) return true;
+  if (!q.includes(" ") && [...q].length >= 4) {
+    const hc = h.replace(/ /g, "");
+    const htc = ht.replace(/ /g, "");
+    if (hc.includes(q) || htc.includes(qt)) return true;
+  }
+  return false;
+}
+
+/** Совпадение по словам, транслиту, слитному написанию и раскладке QWERTY→ЙЦУКЕН.
+ * Правило синхронизировано с `search_matches` в Rust. Пустой запрос совпадает со всем. */
 export function matchesQuery(name: string, query: string): boolean {
   const q = norm(query);
   if (q === "") return true;
   const h = norm(name);
-  return hasWords(h, q) || hasWords(translit(h), translit(q));
+  const ht = translit(h);
+  if (baseMatch(h, ht, q)) return true;
+  const lower = query.toLowerCase();
+  const hasCyr = /\p{Script=Cyrillic}/u.test(lower);
+  const hasEn = /[a-z.,;'\[\]`]/.test(lower);
+  if (!hasCyr && hasEn) {
+    const switched = norm(switchEnToRu(lower));
+    if (switched && baseMatch(h, ht, switched)) return true;
+  }
+  return false;
+}
+
+export interface BrandFilter {
+  key: string;
+  label: string;
+  terms: string[];
+}
+
+export const BRAND_FILTERS: BrandFilter[] = [
+  { key: "sber", label: "Сбер", terms: ["сбер", "сбол", "sber", "sbol"] },
+  { key: "tbank", label: "Т-Банк", terms: ["т-банк", "тинькофф", "тинькоф", "tbank", "tinkoff"] },
+  { key: "alfa", label: "Альфа", terms: ["альфа", "alfa"] },
+  { key: "vtb", label: "ВТБ", terms: ["втб", "vtb"] },
+  { key: "gpb", label: "Газпромбанк", terms: ["газпромбанк", "гпб", "gazprombank", "gpb"] },
+  { key: "rshb", label: "РСХБ", terms: ["рсхб", "россельхозбанк", "rshb"] },
+  { key: "mts", label: "МТС", terms: ["мтс", "mts"] },
+  { key: "vk", label: "VK / Mail", terms: ["vk", "вк", "mail", "одноклассники", "юла"] },
+];
+
+function brandTermsForQuery(query: string): string[] {
+  const candidates = [norm(query)];
+  const lower = query.toLowerCase();
+  if (!/\p{Script=Cyrillic}/u.test(lower) && /[a-z.,;'\[\]`]/.test(lower)) {
+    const sw = norm(switchEnToRu(lower));
+    if (sw) candidates.push(sw);
+  }
+  for (const nq of candidates) {
+    if (!nq || nq.includes(" ")) continue;
+    const hit = BRAND_FILTERS.find((b) =>
+      b.terms.some((t) => {
+        const nt = norm(t);
+        const qLen = [...nq].length;
+        const tLen = [...nt].length;
+        return nq === nt || (qLen >= 4 && nt.startsWith(nq)) || (tLen >= 4 && nq.startsWith(nt));
+      }),
+    );
+    if (hit) return hit.terms;
+  }
+  return [];
 }
 
 /** Поиск по имени и по любому другому названию записи каталога. */
@@ -59,11 +136,32 @@ export function searchId(query: string): string | null {
   return /^(?:(?:https?|itms-appss?):\/\/)?(?:apps|itunes)\.apple\.com\/(?:[a-z]{2}\/)?app\/(?:[^/?#]+\/)?id([1-9]\d{5,11})\/?(?:[?#].*)?$/i.exec(term)?.[1] ?? null;
 }
 
+export function looksLikeLink(query: string): boolean {
+  const term = query.trim();
+  if (!term) return false;
+  return /(?:apps|itunes)\.apple\.com\//i.test(term) || /^(?:https?:\/\/|itms-appss?:\/\/)/i.test(term) || searchId(term) !== null;
+}
+
+function rowSearchFields(r: RowDto): string[] {
+  return [r.name, ...r.aliases, r.bundle_id, r.seller ?? ""].filter(Boolean);
+}
+
+export function matchesBrand(r: RowDto, brandKey: string | null | undefined): boolean {
+  if (!brandKey) return true;
+  const brand = BRAND_FILTERS.find((b) => b.key === brandKey);
+  if (!brand) return true;
+  const fields = rowSearchFields(r);
+  return brand.terms.some((t) => fields.some((f) => matchesQuery(f, t)));
+}
+
 export function matchesRow(r: RowDto, query: string): boolean {
   const id = searchId(query);
   if (id) return String(r.track_id) === id;
   if (r.bundle_id && r.bundle_id.toLowerCase() === query.trim().toLowerCase()) return true;
-  return matchesQuery(r.name, query) || r.aliases.some((a) => matchesQuery(a, query));
+  const fields = rowSearchFields(r);
+  if (fields.some((f) => matchesQuery(f, query))) return true;
+  const extra = brandTermsForQuery(query);
+  return extra.length > 0 && extra.some((t) => fields.some((f) => matchesQuery(f, t)));
 }
 
 /** Короче — в App Store не ищем, группы «В App Store» нет. */
@@ -88,21 +186,35 @@ export function hasNewer(r: RowDto): boolean {
   return r.installed_version !== null && !!r.available_version && r.installed_version !== r.available_version && r.install_state !== "installed";
 }
 
-export type Chip = "all" | "bank" | "social" | "travel" | "buy" | "on" | "new";
+export type Chip = "available" | "removed" | "history" | "phone" | "all";
 
 const CHIPS: { key: Chip; label: string }[] = [
-  { key: "all", label: "Все" },
-  { key: "bank", label: "Банки" },
-  { key: "social", label: "Соцсети и почта" },
-  { key: "travel", label: "Транспорт и покупки" },
-  { key: "buy", label: "Мои покупки" },
-  { key: "on", label: "На iPhone" },
-  { key: "new", label: "Есть новее" },
+  { key: "available", label: "Доступные мне" },
+  { key: "removed", label: "Удалённые из РФ" },
+  { key: "history", label: "История Apple ID" },
+  { key: "phone", label: "На iPhone" },
+  { key: "all", label: "Весь каталог" },
 ];
 
-/** Без телефона «На iPhone» и «Есть новее» всегда пусты — их не показываем. */
+export interface FilterOpts {
+  withPhone?: boolean;
+  historyIds?: Set<number>;
+  onlyRemoved?: boolean;
+  onlyMissingPurchases?: boolean;
+  purchaseIds?: Set<number> | null;
+  onlyUpdates?: boolean;
+  brand?: string | null;
+  historySort?: "date" | "name";
+  owned?: OwnedMap;
+}
+
+function normalizeOpts(opts: FilterOpts | boolean | undefined): FilterOpts {
+  return typeof opts === "boolean" ? { withPhone: opts } : (opts ?? {});
+}
+
+/** Без телефона раздел «На iPhone» не показываем. */
 export function chipList(withPhone: boolean): { key: Chip; label: string }[] {
-  return withPhone ? CHIPS : CHIPS.filter((c) => c.key !== "on" && c.key !== "new");
+  return withPhone ? CHIPS : CHIPS.filter((c) => c.key !== "phone");
 }
 
 /** Стрелки в разделах (roving tabindex): куда перевести фокус; `null` — клавиша не наша. */
@@ -114,7 +226,7 @@ export function rovingIndex(key: string, current: number, n: number): number | n
   return null;
 }
 
-export type GroupKey = "catalog" | "phone" | "buy" | "history" | "store";
+export type GroupKey = "buy" | "history" | "phone" | "catalog" | "store";
 
 function groupOf(r: RowDto): GroupKey {
   if (isFirstGroup(r)) return "catalog";
@@ -123,58 +235,93 @@ function groupOf(r: RowDto): GroupKey {
   return r.source === "phone" ? "phone" : "buy";
 }
 
-function inChip(r: RowDto, chip: Chip, withPhone: boolean): boolean {
+function isConfirmedAvailable(r: RowDto, owned?: OwnedMap): boolean {
+  if (r.other_account) return false;
+  if (r.source !== "removed") return true;
+  if (r.has_saved_copy || r.owned === true) return true;
+  return owned?.get(r.track_id)?.kind === "yes";
+}
+
+function inChip(r: RowDto, chip: Chip, opts: FilterOpts, query: string): boolean {
+  const withPhone = opts.withPhone ?? true;
   switch (chip) {
+    case "available": {
+      if (r.other_account) return false;
+      const searching = query.trim() !== "" || Boolean(opts.brand);
+      return isConfirmedAvailable(r, opts.owned) || searching;
+    }
+    case "removed":
+      return r.removed_from_ru || r.source === "removed";
+    case "history":
+      return opts.historyIds ? opts.historyIds.has(r.track_id) : r.source === "history";
+    case "phone":
+      return withPhone && r.installed_version !== null;
     case "all":
       return true;
-    case "bank":
-    case "social":
-    case "travel":
-      return r.category === chip;
-    case "buy":
-      return groupOf(r) === "buy";
-    case "on":
-      return withPhone && r.installed_version !== null;
-    case "new":
-      return withPhone && hasNewer(r);
   }
 }
 
-/** Счётчики на чипах: каждый с учётом поиска. */
-export function chipCounts(rows: RowDto[], query: string, withPhone: boolean): Record<Chip, number> {
+function matchesFilters(r: RowDto, chip: Chip, query: string, opts: FilterOpts): boolean {
+  if (!inChip(r, chip, opts, query) || !shownFor(r, query)) return false;
+  if (opts.brand && !matchesBrand(r, opts.brand)) return false;
+  if (opts.onlyRemoved && !(r.removed_from_ru || r.source === "removed")) return false;
+  if (chip === "phone" && opts.onlyUpdates && !hasNewer(r)) return false;
+  if (chip === "history" && opts.onlyMissingPurchases && opts.purchaseIds?.has(r.track_id)) return false;
+  return true;
+}
+
+/** Счётчики на разделах: каждый с учётом поиска. */
+export function chipCounts(rows: RowDto[], query: string, optsOrWithPhone: FilterOpts | boolean = true): Record<Chip, number> {
+  const opts = normalizeOpts(optsOrWithPhone);
   const found = rows.filter((r) => shownFor(r, query));
   const out = {} as Record<Chip, number>;
-  for (const { key } of CHIPS) out[key] = found.filter((r) => inChip(r, key, withPhone)).length;
+  for (const { key } of CHIPS) out[key] = found.filter((r) => inChip(r, key, opts, query)).length;
   return out;
 }
 
-const TITLES: Record<GroupKey, string> = { catalog: "Каталог", phone: "С этого iPhone", buy: "Мои покупки", history: "Из истории покупок", store: "В App Store" };
+const TITLES: Record<GroupKey, string> = {
+  buy: "Мои покупки",
+  history: "Из истории покупок",
+  phone: "С этого iPhone",
+  catalog: "Удалённые из App Store",
+  store: "В App Store",
+};
 
-/** Группы «Выбора» после чипа и поиска, всегда первые три и в этом порядке (пустые тоже);
- * «В App Store» — четвёртой, только при запросе от трёх букв. */
-export function visibleGroups(rows: RowDto[], chip: Chip, query: string, withPhone = true): { key: GroupKey; title: string; rows: RowDto[] }[] {
-  const shown = rows.filter((r) => inChip(r, chip, withPhone) && shownFor(r, query));
-  const keys: GroupKey[] = ["catalog", "phone", "buy"];
-  // «Из истории покупок» — только после поиска по истории (`open_history`)
-  if (rows.some((r) => r.source === "history")) keys.push("history");
-  if (storeTerm(query) !== null) keys.push("store");
-  return keys.map((key) => ({ key, title: TITLES[key], rows: shown.filter((r) => groupOf(r) === key) }));
+/** Группы «Выбора» после раздела, поиска и фильтров. Впереди — ваши покупки и история, затем телефон, каталог и App Store. */
+export function visibleGroups(
+  rows: RowDto[],
+  chip: Chip,
+  query: string,
+  optsOrWithPhone: FilterOpts | boolean = true,
+): { key: GroupKey; title: string; rows: RowDto[] }[] {
+  const opts = normalizeOpts(optsOrWithPhone);
+  if (chip === "history") {
+    const historyRows = rows
+      .filter((r) => matchesFilters(r, "history", query, opts))
+      .sort((a, b) =>
+        opts.historySort === "name"
+          ? a.name.localeCompare(b.name, "ru")
+          : (b.purchased_at ?? "").localeCompare(a.purchased_at ?? "") || a.name.localeCompare(b.name, "ru"),
+      );
+    return [{ key: "history", title: TITLES.history, rows: historyRows }];
+  }
+  const shown = rows.filter((r) => matchesFilters(r, chip, query, opts));
+  const keys: GroupKey[] = ["buy", "history", "phone", "catalog"];
+  const effectiveKeys = rows.some((r) => r.source === "history") ? keys : keys.filter((k) => k !== "history");
+  if (storeTerm(query) !== null) effectiveKeys.push("store");
+  return effectiveKeys.map((key) => ({ key, title: TITLES[key], rows: shown.filter((r) => groupOf(r) === key) }));
 }
 
-/** Сколько выбранных строк не видно из-за чипа или поиска: «Снять всё» и «Вернуть» их тоже касаются. */
-export function hiddenCount(chosen: RowDto[], chip: Chip, query: string, withPhone: boolean): number {
-  return chosen.filter((r) => !(inChip(r, chip, withPhone) && shownFor(r, query))).length;
+/** Сколько выбранных строк не видно из-за раздела, поиска или фильтров. */
+export function hiddenCount(chosen: RowDto[], chip: Chip, query: string, optsOrWithPhone: FilterOpts | boolean = true): number {
+  const opts = normalizeOpts(optsOrWithPhone);
+  return chosen.filter((r) => !matchesFilters(r, chip, query, opts)).length;
 }
 
 /** Надпись нижней панели без размера. */
 export function selectionLabel(count: number, hidden: number): string {
   if (!count) return "Ничего не выбрано";
   return hidden ? `Выбрано ${count} · ${hidden} скрыто фильтром` : `Выбрано ${count}`;
-}
-
-/** Короткий итог для экранного диктора вместо озвучивания всего списка. */
-export function foundText(rows: RowDto[], chip: Chip, query: string, withPhone = true): string {
-  return `Показано ${visibleGroups(rows, chip, query, withPhone).reduce((n, g) => n + g.rows.length, 0)}`;
 }
 
 /** «Выбрать все в группе»: что выбирается и выбрано ли уже всё. Уже стоящие той же версии пропускаются. */
@@ -232,9 +379,9 @@ export function dropStoreRows(rows: RowDto[], selected: Set<number>): RowDto[] {
   return rows.filter((r) => r.source !== "store" || selected.has(r.track_id));
 }
 
-/** Права проверяет `check_owned`: каталог, App Store и «С этого iPhone» (кроме чужого Apple ID). */
+/** Права может проверить `check_owned`: каталог, App Store и «С этого iPhone» (кроме чужого Apple ID). */
 function needsCheck(r: RowDto): boolean {
-  return r.source === "removed" || r.source === "store" || r.source === "history" || (r.source === "phone" && !r.other_account);
+  return r.source === "removed" || r.source === "store" || (r.source === "phone" && !r.other_account);
 }
 
 /** Подсказка у нижней панели, когда телефона нет. */
@@ -267,18 +414,18 @@ export function addLinkRow(rows: RowDto[], added: RowDto): RowDto[] {
   return [added, ...rows];
 }
 
-function fromOwned(owned: boolean | null): OwnedState {
+function fromOwned(owned: boolean | null, source?: RowSource): OwnedState {
   if (owned === true) return { kind: "yes" };
   if (owned === false) return { kind: "no" };
-  return { kind: "checking" };
+  if (source === "history") return { kind: "yes" };
+  return { kind: "idle" };
 }
 
 export function initialOwned(rows: RowDto[]): OwnedMap {
-  return new Map(rows.map((r) => [r.track_id, fromOwned(r.owned)]));
+  return new Map(rows.map((r) => [r.track_id, fromOwned(r.owned, r.source)]));
 }
 
-/** Записи каталога и строки «С этого iPhone» (кроме чужого Apple ID), которые ещё не проверены.
- * Уже известные Rust помнит сам. */
+/** Записи каталога и строки «С этого iPhone» (кроме чужого Apple ID), которые ещё не проверены. */
 export function idsToCheck(rows: RowDto[]): number[] {
   return rows.filter((r) => needsCheck(r) && r.owned === null).map((r) => r.track_id);
 }
@@ -296,6 +443,24 @@ export function applyOwned(map: OwnedMap, ev: OwnedEvent): OwnedMap {
     m.set(ev.track_id, fromOwned(ev.owned));
   }
   return m;
+}
+
+/** Видимые строки в статусе `idle`: если их немного (`<= limit`), можно проверить автоматически. */
+export function idleRowsForAutoCheck(groups: { rows: RowDto[] }[], map: OwnedMap, limit = 6): number[] {
+  const ids: number[] = [];
+  const seen = new Set<number>();
+  for (const g of groups) {
+    for (const r of g.rows) {
+      if (!needsCheck(r) || r.has_saved_copy) continue;
+      const st = map.get(r.track_id);
+      if (st && st.kind !== "idle") continue;
+      if (seen.has(r.track_id)) continue;
+      seen.add(r.track_id);
+      ids.push(r.track_id);
+      if (ids.length > limit) return [];
+    }
+  }
+  return ids;
 }
 
 /** Что ещё ждёт `check_owned`: новый вызов отменяет прежний, поэтому после покупок шлём всё ждущее
@@ -319,22 +484,29 @@ export function recheckIds(map: OwnedMap, id: number): number[] {
   return [id, ...waiting];
 }
 
-export type CellTone = "ok" | "plain" | "muted" | "warn" | "checking" | "retry";
+export type CellTone = "ok" | "plain" | "muted" | "warn" | "checking" | "retry" | "idle";
 
 /** Ячейка «На этом Apple ID». Правила по порядку, первое совпавшее. */
 export function ownedCell(r: RowDto, s: OwnedState | undefined, toIphone: boolean): { text: string; tone: CellTone } {
   if (r.ipad_only && toIphone) return { text: "только для iPad", tone: "warn" };
   if (r.other_account) return { text: r.purchaser_masked ? `Куплено на другом Apple ID (${r.purchaser_masked})` : "Куплено на другом Apple ID", tone: "warn" };
-  if ((r.source === "removed" || r.source === "phone" || r.source === "store" || r.source === "history") && !r.has_saved_copy) {
-    if (!s || s.kind === "checking") return { text: "Проверяем…", tone: "checking" };
+  if (r.unknown_account) return { text: "Неизвестный Apple ID", tone: "muted" };
+  if (r.has_saved_copy) return { text: "Есть копия на компьютере", tone: "plain" };
+  if (r.source === "history") {
+    if (s?.kind === "checking") return { text: "Проверяем…", tone: "checking" };
+    if (s?.kind === "gone") return { text: "Apple больше не отдаёт", tone: "muted" };
+    if (s?.kind === "no") return { text: "Нет на вашем Apple ID", tone: "muted" };
+    if (s?.kind === "error") return { text: "Не удалось проверить · повторить", tone: "retry" };
+    return { text: "В истории Apple ID", tone: "ok" };
+  }
+  if (r.source === "removed" || r.source === "phone" || r.source === "store") {
+    if (!s || s.kind === "idle") return { text: "Проверить", tone: "idle" };
+    if (s.kind === "checking") return { text: "Проверяем…", tone: "checking" };
     if (s.kind === "gone") return { text: "Apple больше не отдаёт", tone: "muted" };
     if (s.kind === "no") return { text: "Нет на вашем Apple ID", tone: "muted" };
     if (s.kind === "error") return { text: "Не удалось проверить · повторить", tone: "retry" };
     return { text: "Куплено", tone: "ok" };
   }
-  // у копии с неизвестным Apple ID всегда есть и has_saved_copy — сначала он
-  if (r.unknown_account) return { text: "Неизвестный Apple ID", tone: "muted" };
-  if (r.has_saved_copy) return { text: "Есть копия на компьютере", tone: "plain" };
   if (r.source === "purchase") return { text: "Куплено", tone: "ok" };
   if (r.source === "link") return s?.kind === "yes" ? { text: "Куплено", tone: "ok" } : { text: "добавлено по ссылке", tone: "muted" };
   return { text: "", tone: "muted" };
@@ -347,7 +519,21 @@ export function phoneCell(r: RowDto, withPhone: boolean): { have: string; newer:
   return { have: r.installed_version || "есть", newer: hasNewer(r) ? r.available_version : null };
 }
 
-/** Строка под названием: откуда приложение и какая версия. */
+/** Форматирует `YYYY-MM-DD` в «скачано ДД.ММ.ГГГГ». */
+export function formatPurchasedDate(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso.trim());
+  return m ? `скачано ${m[3]}.${m[2]}.${m[1]}` : null;
+}
+
+function brandPrefix(r: RowDto): string | null {
+  if (!r.disguised) return null;
+  const alias = r.aliases[0]?.trim();
+  if (!alias || matchesQuery(r.name, alias)) return null;
+  return alias;
+}
+
+/** Строка под названием: настоящий бренд (у клонов), откуда приложение, версия и дата покупки. */
 export function subLine(
   r: RowDto,
   s: OwnedState | undefined,
@@ -358,9 +544,13 @@ export function subLine(
   const tooOld = toIphone ? tooOldNote(r.min_ios, opts.phoneIos ?? null) : null;
   if (tooOld) return { text: tooOld, tone: "warn", note: downloadOnlyNote(opts.phoneIos ?? "") };
   const base = subBase(r, s);
-  // «доступно X» для строк не из магазина, которых нет на телефоне (магазин говорит это сам)
-  if (r.source !== "store" && r.installed_version === null && r.available_version) return { ...base, text: `${base.text} · доступно ${r.available_version}` };
-  return base;
+  const parts = [
+    brandPrefix(r),
+    base.text,
+    r.source !== "store" && r.installed_version === null && r.available_version ? `доступно ${r.available_version}` : null,
+    formatPurchasedDate(r.purchased_at),
+  ].filter(Boolean);
+  return { ...base, text: parts.join(" · ") };
 }
 
 function subBase(r: RowDto, s: OwnedState | undefined): { text: string; tone: CellTone; note?: string } {
@@ -368,7 +558,7 @@ function subBase(r: RowDto, s: OwnedState | undefined): { text: string; tone: Ce
     case "removed":
       return { text: "удалено из российского App Store", tone: "muted" };
     case "purchase":
-      return { text: r.removed_from_ru ? "нет в российском App Store" : "в ваших покупках", tone: "muted" };
+      return { text: r.removed_from_ru ? "удалено из App Store" : "в ваших покупках", tone: "muted" };
     case "phone":
       return { text: r.version ? `с телефона ${r.version}` : "с этого iPhone", tone: "muted" };
     case "store": {
@@ -376,7 +566,7 @@ function subBase(r: RowDto, s: OwnedState | undefined): { text: string; tone: Ce
       return s?.kind === "no" ? { text, tone: "muted", note: NAMESAKE_NOTE } : { text, tone: "muted" };
     }
     case "history":
-      return { text: "из истории покупок", tone: "muted" };
+      return { text: r.removed_from_ru ? "из истории · удалено из App Store" : "из истории покупок", tone: "muted" };
     case "saved":
       return { text: "копия на компьютере", tone: "muted" };
     default:
@@ -385,19 +575,21 @@ function subBase(r: RowDto, s: OwnedState | undefined): { text: string; tone: Ce
 }
 
 /** Состояние строки для экранного диктора по ячейке «На этом Apple ID». Невыбираемая остаётся в порядке Tab
- * (`aria-disabled`, а не `disabled`) и называет причину; строка «повторить проверку» — обычная кнопка, не переключатель. */
+ * (`aria-disabled`, а не `disabled`) и называет причину; «Проверить» / «повторить» — обычная кнопка. */
 export function rowA11y(name: string, owned: { text: string; tone: CellTone }, enabled: boolean, isSelected: boolean): { pressed: "true" | "false" | null; disabled: boolean; label: string | null } {
   if (owned.tone === "retry") return { pressed: null, disabled: false, label: null };
+  if (owned.tone === "idle") return { pressed: null, disabled: false, label: `${name}: проверить наличие на этом Apple ID` };
   if (!enabled) return { pressed: "false", disabled: true, label: `${name}, не выбрать: ${owned.text}` };
   return { pressed: String(isSelected) as "true" | "false", disabled: false, label: null };
 }
 
 /** Запись каталога можно выбрать, если покупка подтверждена или копия уже лежит на компьютере.
- * Строку «С этого iPhone» — так же, и только если она куплена не на другом Apple ID. */
+ * Строку из истории покупок этого Apple ID можно выбрать сразу (пока явно не отклонена). */
 export function canSelect(r: RowDto, s: OwnedState | undefined, targetIphone = false): boolean {
   if (r.ipad_only && targetIphone) return false;
   if (r.other_account) return false;
-  if (r.source !== "removed" && r.source !== "phone" && r.source !== "store" && r.source !== "history") return true;
+  if (r.source === "history") return (s?.kind !== "no" && s?.kind !== "gone") || r.has_saved_copy;
+  if (r.source !== "removed" && r.source !== "phone" && r.source !== "store") return true;
   return s?.kind === "yes" || r.has_saved_copy;
 }
 

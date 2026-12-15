@@ -1,12 +1,13 @@
 import { defineConfig } from "vite";
+import { configDefaults } from "vitest/config";
 // @ts-expect-error type error without @types/node package
 import process from "node:process";
 const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
 export default defineConfig(() => ({
-  // vitest: тесты только этого дерева, не копий в .claude/worktrees
-  test: { exclude: ["**/node_modules/**", "**/.claude/**", "**/.worktrees/**", "**/dist/**"] },
+  // vitest: keep the defaults and exclude agent/worktree copies of this tree
+  test: { exclude: [...configDefaults.exclude, "**/.claude/**", "**/.worktrees/**"] },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //

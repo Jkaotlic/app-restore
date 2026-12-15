@@ -6,7 +6,7 @@ type Item = { adamId: string; name: string; type: string; date: string | null };
 type Page = { items: Item[]; next: string | null } | null;
 interface Api {
   extractApps(json: unknown): Page;
-  nextBody(pageBody: unknown, batchId: string): { batchId: string; dsids: unknown[] };
+  nextBody(pageBody: unknown, batchId: string, first?: unknown): { batchId: string; dsids: unknown[]; [k: string]: unknown };
   isSearchUrl(url: string): boolean;
   crawl(
     first: unknown,
@@ -90,9 +90,10 @@ describe("history page script", () => {
     expect(api.extractApps(json)!.items).toEqual([{ adamId: "1234567", name: "", type: "IOSApp", date: null }]);
   });
 
-  it("builds the next request from the page's own dsids", () => {
+  it("builds the next request preserving fields and falling back to query.dsids", () => {
     const api = load();
-    expect(api.nextBody({ batchId: null, dsids: ["1000000001"] }, "B2")).toEqual({ batchId: "B2", dsids: ["1000000001"] });
+    expect(api.nextBody({ batchId: null, dsids: ["1000000001"], filter: "all" }, "B2")).toEqual({ batchId: "B2", dsids: ["1000000001"], filter: "all" });
+    expect(api.nextBody({}, "B2", { query: { dsids: ["1000000002"] } })).toEqual({ batchId: "B2", dsids: ["1000000002"] });
     expect(api.nextBody({}, "B2")).toEqual({ batchId: "B2", dsids: [] });
   });
 
@@ -194,5 +195,91 @@ describe("history page script", () => {
     expect(made[0].role).toBe("status");
     expect((made[0].style as Record<string, string>).position).toBe("fixed");
     expect((made[0].style as Record<string, string>).pointerEvents).toBe("none");
+  });
+
+  it("packed strips a trailing lone surrogate at MAX_NAME and caps adamId", () => {
+    const api = load();
+    const withEmojiAtBoundary = "a".repeat(199) + "😀rest";
+    const packs = api.packed([{ adamId: "1".repeat(80), name: withEmojiAtBoundary, type: "IOSApp", date: null }]);
+    expect(packs[0][0].name.length).toBe(199);
+    expect(() => JSON.parse(JSON.stringify(packs[0][0].name))).not.toThrow();
+    expect(packs[0][0].adamId.length).toBe(32);
+  });
+
+  it("forces POST with JSON content-type, decodes Uint8Array body, refreshes rotating headers, and retries 503", async () => {
+    const invoke = vi.fn().mockResolvedValue(undefined);
+    const firstHeaders = new Headers({ scnt: "scnt-2", "x-csrf-token": "csrf-2" });
+    const p1 = new Response(JSON.stringify({ ...page(["1234567"], "B2"), query: { dsids: ["42"] } }), { status: 200, headers: firstHeaders });
+    const p2Fail = new Response("busy", { status: 503 });
+    const p2Ok = new Response(JSON.stringify(page(["2345678"], null)), { status: 200 });
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(p1)
+      .mockResolvedValueOnce(p2Fail)
+      .mockResolvedValueOnce(p2Ok);
+    const root = {
+      location: { hostname: "reportaproblem.apple.com" },
+      fetch,
+      document: {},
+      addEventListener: () => {},
+      __TAURI_INTERNALS__: { invoke },
+      get top() { return this; },
+    };
+    new Function("globalThis", "setInterval", "setTimeout", script)(root, () => {}, (fn: () => void) => fn());
+    const encoded = new TextEncoder().encode(JSON.stringify({ dsids: ["42"], extra: 1 }));
+    await (root.fetch as typeof fetch)("/api/purchase/search", { method: "GET", headers: { scnt: "scnt-1" }, body: encoded as unknown as BodyInit });
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+
+    expect(fetch).toHaveBeenCalledTimes(3);
+    const [, secondInit] = fetch.mock.calls[1] as [string, RequestInit];
+    expect(secondInit.method).toBe("POST");
+    const h2 = new Headers(secondInit.headers);
+    expect(h2.get("content-type")).toBe("application/json");
+    expect(h2.get("scnt")).toBe("scnt-2");
+    expect(h2.get("x-csrf-token")).toBe("csrf-2");
+    expect(JSON.parse(String(secondInit.body))).toEqual({ batchId: "B2", dsids: ["42"], extra: 1 });
+    expect(invoke.mock.calls[1][1]).toMatchObject({ items: [{ adamId: "2345678" }], done: true, error: null });
+  });
+
+  it("falls back to passive scroll-capture without closing the window when page 2 fails with 403", async () => {
+    const invoke = vi.fn().mockResolvedValue(undefined);
+    const made: Record<string, unknown>[] = [];
+    const doc = {
+      body: { append: (el: Record<string, unknown>) => (el.isConnected = true) },
+      documentElement: {},
+      getElementById: (id: string) => made.find((e) => e.id === id && e.isConnected) ?? null,
+      createElement: () => {
+        const el: Record<string, unknown> = { style: {}, isConnected: false, setAttribute: (k: string, v: string) => (el[k] = v) };
+        made.push(el);
+        return el;
+      },
+    };
+    const ids14 = Array.from({ length: 14 }, (_, i) => String(1000000 + i));
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json(page(ids14, "B2")))
+      .mockResolvedValueOnce(new Response("forbidden", { status: 403 }))
+      // Manual scroll by Apple page (with batchId in body!)
+      .mockResolvedValueOnce(Response.json(page(["2000001"], null)));
+    const root = {
+      location: { hostname: "reportaproblem.apple.com" },
+      fetch,
+      document: doc,
+      addEventListener: () => {},
+      __TAURI_INTERNALS__: { invoke },
+      get top() { return this; },
+    };
+    new Function("globalThis", "setInterval", "setTimeout", script)(root, () => {}, (fn: () => void) => fn());
+    await (root.fetch as typeof fetch)("/api/purchase/search", { method: "POST", body: JSON.stringify({ dsids: ["1"] }) });
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+
+    // Crucial: page 2 403 must NOT send fatal error:"http" and must send safe detail:"http_403"
+    expect(invoke.mock.calls[1][1]).toMatchObject({ items: [], done: false, error: null, detail: "http_403" });
+    expect(String(made[0].textContent)).toContain("пролистайте");
+    expect(String(made[0].textContent)).toContain("14");
+
+    // Now user scrolls manually -> Apple's own request has batchId:"B2" -> passive capture picks it up!
+    await (root.fetch as typeof fetch)("/api/purchase/search", { method: "POST", body: JSON.stringify({ batchId: "B2", dsids: ["1"] }) });
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(3));
+    expect(invoke.mock.calls[2][1]).toMatchObject({ items: [{ adamId: "2000001" }], done: true, error: null });
+    expect(String(made[0].textContent)).toContain("Готово, найдено 15");
   });
 });

@@ -1,10 +1,9 @@
-
 //! Сверка с российским App Store через публичный iTunes Lookup.
 use crate::errors::AppError;
+use crate::retry::{APPLE_DELAYS, with_retry};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use crate::retry::{APPLE_DELAYS, with_retry};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,7 +22,11 @@ pub struct Presence {
 
 /// `minimumOsVersion` записи Lookup/Search; пусто — `None`.
 fn min_os_of(r: &Value) -> Option<String> {
-    r.get("minimumOsVersion").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+    r.get("minimumOsVersion")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
 }
 
 #[async_trait]
@@ -45,22 +48,39 @@ impl ReqwestFetch {
     pub fn new() -> Self {
         // GitHub API без User-Agent отвечает 403.
         let ua = concat!("app-restore/", env!("CARGO_PKG_VERSION"));
-        Self(reqwest::Client::builder().timeout(TIMEOUT).user_agent(ua).build().unwrap_or_default())
+        Self(
+            reqwest::Client::builder()
+                .timeout(TIMEOUT)
+                .user_agent(ua)
+                .build()
+                .unwrap_or_default(),
+        )
     }
 }
 
 #[async_trait]
 impl Fetch for ReqwestFetch {
     async fn get(&self, url: &str) -> Result<String, AppError> {
-        let resp = self.0.get(url).send().await.map_err(|_| AppError::AppleUnavailable { status: None })?;
+        let resp = self
+            .0
+            .get(url)
+            .send()
+            .await
+            .map_err(|_| AppError::AppleUnavailable { status: None })?;
         let status = resp.status();
         if status.as_u16() == 429 || status.is_server_error() {
-            return Err(AppError::AppleUnavailable { status: Some(status.as_u16()) });
+            return Err(AppError::AppleUnavailable {
+                status: Some(status.as_u16()),
+            });
         }
         if !status.is_success() {
-            return Err(AppError::Unknown { detail: format!("lookup: HTTP {}", status.as_u16()) });
+            return Err(AppError::Unknown {
+                detail: format!("lookup: HTTP {}", status.as_u16()),
+            });
         }
-        resp.text().await.map_err(|_| AppError::AppleUnavailable { status: None })
+        resp.text()
+            .await
+            .map_err(|_| AppError::AppleUnavailable { status: None })
     }
 }
 
@@ -72,12 +92,20 @@ pub struct HttpLookup {
 
 impl HttpLookup {
     pub fn new() -> Self {
-        Self { fetch: Arc::new(ReqwestFetch::new()), base: LOOKUP_URL.into(), delays: APPLE_DELAYS.to_vec() }
+        Self {
+            fetch: Arc::new(ReqwestFetch::new()),
+            base: LOOKUP_URL.into(),
+            delays: APPLE_DELAYS.to_vec(),
+        }
     }
 
     #[cfg(test)]
     fn with_fetch(fetch: Arc<dyn Fetch>, base: &str) -> Self {
-        Self { fetch, base: base.into(), delays: APPLE_DELAYS.to_vec() }
+        Self {
+            fetch,
+            base: base.into(),
+            delays: APPLE_DELAYS.to_vec(),
+        }
     }
 
     #[cfg(test)]
@@ -88,23 +116,34 @@ impl HttpLookup {
 
     fn url(&self, batch: &[i64], country: &str) -> String {
         let ids: Vec<String> = batch.iter().map(i64::to_string).collect();
-        format!("{}?id={}&country={country}&entity=software", self.base, ids.join(","))
+        format!(
+            "{}?id={}&country={country}&entity=software",
+            self.base,
+            ids.join(",")
+        )
     }
 }
 
 fn parse(body: &str) -> Result<Presence, AppError> {
-    let v: Value = serde_json::from_str(body)
-        .map_err(|e| AppError::Unknown { detail: format!("lookup: неверный JSON: {e}") })?;
+    let v: Value = serde_json::from_str(body).map_err(|e| AppError::Unknown {
+        detail: format!("lookup: неверный JSON: {e}"),
+    })?;
     let results = v
         .get("results")
         .and_then(Value::as_array)
-        .ok_or_else(|| AppError::Unknown { detail: "lookup: нет поля results".into() })?;
+        .ok_or_else(|| AppError::Unknown {
+            detail: "lookup: нет поля results".into(),
+        })?;
     let mut p = Presence::default();
     for r in results {
-        let Some(id) = r.get("trackId").and_then(Value::as_i64) else { continue };
+        let Some(id) = r.get("trackId").and_then(Value::as_i64) else {
+            continue;
+        };
         p.ids.insert(id);
         // Apple отдаёт размер строкой («243731456»); на всякий случай и числом
-        let size = r.get("fileSizeBytes").and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+        let size = r
+            .get("fileSizeBytes")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
         if let Some(n) = size {
             p.sizes.insert(id, n);
         }
@@ -118,16 +157,26 @@ fn parse(body: &str) -> Result<Presence, AppError> {
 /// Имя и bundle id приложения из ответа Lookup; запись ищется по trackId.
 fn parse_name(body: &str, track_id: i64) -> Option<(String, String)> {
     let v: Value = serde_json::from_str(body).ok()?;
-    let r = v.get("results")?.as_array()?.iter().find(|r| r.get("trackId").and_then(Value::as_i64) == Some(track_id))?;
+    let r = v
+        .get("results")?
+        .as_array()?
+        .iter()
+        .find(|r| r.get("trackId").and_then(Value::as_i64) == Some(track_id))?;
     let name = r.get("trackName")?.as_str()?.trim();
-    let bundle = r.get("bundleId").and_then(Value::as_str).unwrap_or_default();
+    let bundle = r
+        .get("bundleId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     (!name.is_empty()).then(|| (name.to_string(), bundle.to_string()))
 }
 
 /// Имя и bundle id по trackId из Lookup без страны. Любой сбой даёт `None`: имя нужно лишь для
 /// подписи строки, его отсутствие не мешает скачиванию.
 pub async fn app_name(fetch: &dyn Fetch, track_id: i64) -> Option<(String, String)> {
-    let body = fetch.get(&format!("{LOOKUP_URL}?id={track_id}&entity=software")).await.ok()?;
+    let body = fetch
+        .get(&format!("{LOOKUP_URL}?id={track_id}&entity=software"))
+        .await
+        .ok()?;
     parse_name(&body, track_id)
 }
 
@@ -161,16 +210,30 @@ pub struct Artwork {
 }
 
 /// Один проход пачками по `ICON_BATCH`; после первого сбоя дальше не спрашивает (общий лимит Lookup).
-async fn artwork_pass(fetch: &dyn Fetch, ids: &[i64], country: Option<&str>) -> (HashMap<i64, String>, Vec<i64>, bool) {
+async fn artwork_pass(
+    fetch: &dyn Fetch,
+    ids: &[i64],
+    country: Option<&str>,
+) -> (HashMap<i64, String>, Vec<i64>, bool) {
     let mut out = HashMap::new();
     let mut answered = vec![];
     for chunk in ids.chunks(ICON_BATCH) {
-        let list = chunk.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        let list = chunk
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
         let url = match country {
             Some(c) => format!("{LOOKUP_URL}?id={list}&country={c}&entity=software"),
             None => format!("{LOOKUP_URL}?id={list}&entity=software"),
         };
-        match fetch.get(&url).await.ok().as_deref().and_then(parse_artwork) {
+        match fetch
+            .get(&url)
+            .await
+            .ok()
+            .as_deref()
+            .and_then(parse_artwork)
+        {
             Some(pairs) => {
                 out.extend(pairs);
                 answered.extend_from_slice(chunk);
@@ -185,7 +248,11 @@ async fn artwork_pass(fetch: &dyn Fetch, ids: &[i64], country: Option<&str>) -> 
 /// (приложения только российского магазина). Сбой — дальше не спрашиваем, ошибок наружу нет.
 pub async fn artwork(fetch: &dyn Fetch, ids: &[i64]) -> Artwork {
     let (mut found, us, failed) = artwork_pass(fetch, ids, None).await;
-    let rest: Vec<i64> = us.iter().copied().filter(|id| !found.contains_key(id)).collect();
+    let rest: Vec<i64> = us
+        .iter()
+        .copied()
+        .filter(|id| !found.contains_key(id))
+        .collect();
     let (ru, failed) = if failed || rest.is_empty() {
         (vec![], failed)
     } else {
@@ -194,8 +261,15 @@ pub async fn artwork(fetch: &dyn Fetch, ids: &[i64]) -> Artwork {
         (ru, ru_failed)
     };
     let ru: HashSet<i64> = ru.into_iter().collect();
-    let answered = us.into_iter().filter(|id| found.contains_key(id) || ru.contains(id)).collect();
-    Artwork { found, answered, failed }
+    let answered = us
+        .into_iter()
+        .filter(|id| found.contains_key(id) || ru.contains(id))
+        .collect();
+    Artwork {
+        found,
+        answered,
+        failed,
+    }
 }
 
 /// Сколько ждём после сбоя пачки иконок: Lookup общий с проверкой покупок и поиском.
@@ -217,7 +291,10 @@ pub async fn cached_icons(
 ) -> HashMap<i64, String> {
     let missing: Vec<i64> = {
         let c = cache.lock().unwrap();
-        ids.iter().copied().filter(|id| !c.contains_key(id)).collect()
+        ids.iter()
+            .copied()
+            .filter(|id| !c.contains_key(id))
+            .collect()
     };
     let allowed = icons_net_allowed(now, *backoff_until.lock().unwrap());
     if !missing.is_empty() && allowed {
@@ -231,7 +308,9 @@ pub async fn cached_icons(
         }
     }
     let c = cache.lock().unwrap();
-    ids.iter().filter_map(|id| Some((*id, c.get(id)?.clone()?))).collect()
+    ids.iter()
+        .filter_map(|id| Some((*id, c.get(id)?.clone()?)))
+        .collect()
 }
 
 const SEARCH_URL: &str = "https://itunes.apple.com/search";
@@ -269,34 +348,31 @@ pub fn url_encode(s: &str) -> String {
     out
 }
 
-/// Match the exact bundle identifier. A name alone is insufficient for automatic selection.
-pub async fn bundle_item(fetch: &dyn Fetch, bundle: &str) -> Result<Option<i64>, AppError> {
-    if bundle.is_empty() || bundle.len() > 255 {
-        return Ok(None);
-    }
-    Ok(identifier_apps(fetch, bundle, false).await?.first().map(|app| app.track_id))
-}
-
-pub async fn identifier_apps(fetch: &dyn Fetch, term: &str, numeric: bool) -> Result<Vec<StoreApp>, AppError> {
-    let field = if numeric { "id" } else { "bundleId" };
-    let url = format!("{LOOKUP_URL}?{field}={}&country=ru&entity=software", url_encode(term));
-    let results = parse_search(&fetch.get(&url).await?)?;
-    Ok(results.into_iter().filter(|app| if numeric { app.track_id.to_string() == term } else { app.bundle_id.eq_ignore_ascii_case(term) }).collect())
-}
-
 fn search_url(base: &str, term: &str) -> String {
-    format!("{base}?term={}&country=ru&entity=software&limit={SEARCH_LIMIT}", url_encode(term))
+    format!(
+        "{base}?term={}&country=ru&entity=software&limit={SEARCH_LIMIT}",
+        url_encode(term)
+    )
 }
 
 /// Разбор ответа Search API. Записи без trackId или без имени пропускаются.
 fn parse_search(body: &str) -> Result<Vec<StoreApp>, AppError> {
-    let v: Value = serde_json::from_str(body)
-        .map_err(|e| AppError::Unknown { detail: format!("search: неверный JSON: {e}") })?;
+    let v: Value = serde_json::from_str(body).map_err(|e| AppError::Unknown {
+        detail: format!("search: неверный JSON: {e}"),
+    })?;
     let results = v
         .get("results")
         .and_then(Value::as_array)
-        .ok_or_else(|| AppError::Unknown { detail: "search: нет поля results".into() })?;
-    let text = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default().trim().to_string();
+        .ok_or_else(|| AppError::Unknown {
+            detail: "search: нет поля results".into(),
+        })?;
+    let text = |r: &Value, k: &str| {
+        r.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
     Ok(results
         .iter()
         .filter_map(|r| {
@@ -305,12 +381,28 @@ fn parse_search(body: &str) -> Result<Vec<StoreApp>, AppError> {
             if name.is_empty() {
                 return None;
             }
-            let size = r.get("fileSizeBytes").and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+            let size = r
+                .get("fileSizeBytes")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
             let ipad_only = r
                 .get("supportedDevices")
                 .and_then(Value::as_array)
-                .is_some_and(|d| !d.is_empty() && !d.iter().any(|x| x.as_str().is_some_and(|s| s.starts_with("iPhone"))));
-            Some(StoreApp { track_id, name, bundle_id: text(r, "bundleId"), version: text(r, "version"), size, ipad_only, seller: text(r, "sellerName"), min_os: min_os_of(r) })
+                .is_some_and(|d| {
+                    !d.is_empty()
+                        && !d
+                            .iter()
+                            .any(|x| x.as_str().is_some_and(|s| s.starts_with("iPhone")))
+                });
+            Some(StoreApp {
+                track_id,
+                name,
+                bundle_id: text(r, "bundleId"),
+                version: text(r, "version"),
+                size,
+                ipad_only,
+                seller: text(r, "sellerName"),
+                min_os: min_os_of(r),
+            })
         })
         .collect())
 }
@@ -328,6 +420,51 @@ pub async fn search(fetch: &dyn Fetch, term: &str) -> Result<Vec<StoreApp>, AppE
         return Ok(vec![]);
     }
     parse_search(&fetch.get(&search_url(SEARCH_URL, term)).await?)
+}
+
+pub async fn bundle_item(fetch: &dyn Fetch, bundle: &str) -> Result<Option<i64>, AppError> {
+    let bundle = bundle.trim();
+    if bundle.is_empty() || bundle.len() > 255 {
+        return Ok(None);
+    }
+    Ok(identifier_apps(fetch, bundle, false)
+        .await?
+        .first()
+        .map(|app| app.track_id))
+}
+
+pub async fn identifier_apps(
+    fetch: &dyn Fetch,
+    term: &str,
+    numeric: bool,
+) -> Result<Vec<StoreApp>, AppError> {
+    let term = term.trim();
+    if term.is_empty() {
+        return Ok(vec![]);
+    }
+    let field = if numeric { "id" } else { "bundleId" };
+    let matches = |results: Vec<StoreApp>| -> Vec<StoreApp> {
+        results
+            .into_iter()
+            .filter(|app| {
+                if numeric {
+                    app.track_id.to_string() == term
+                } else {
+                    app.bundle_id.eq_ignore_ascii_case(term)
+                }
+            })
+            .collect()
+    };
+    let ru_url = format!(
+        "{LOOKUP_URL}?{field}={}&country=ru&entity=software",
+        url_encode(term)
+    );
+    let ru = matches(parse_search(&fetch.get(&ru_url).await?)?);
+    if !ru.is_empty() {
+        return Ok(ru);
+    }
+    let global_url = format!("{LOOKUP_URL}?{field}={}&entity=software", url_encode(term));
+    Ok(matches(parse_search(&fetch.get(&global_url).await?)?))
 }
 
 #[async_trait]
@@ -360,23 +497,44 @@ mod tests {
         async fn get(&self, _: &str) -> Result<String, AppError> {
             let mut c = self.calls.lock().unwrap();
             *c += 1;
-            if *c <= self.fails { Err(AppError::AppleUnavailable { status: Some(503) }) } else { Ok(fixture("lookup-ru.json")) }
+            if *c <= self.fails {
+                Err(AppError::AppleUnavailable { status: Some(503) })
+            } else {
+                Ok(fixture("lookup-ru.json"))
+            }
         }
     }
 
     #[tokio::test]
     async fn retries_503_then_succeeds() {
-        let f = Arc::new(FlakyFetch { fails: 2, calls: Mutex::new(0) });
-        let l = HttpLookup::with_fetch(f.clone(), "https://lookup.example.com/lookup").with_delays(vec![Duration::ZERO; 3]);
-        assert!(l.present_in(&[686449807], "ru").await.unwrap().ids.contains(&686449807));
+        let f = Arc::new(FlakyFetch {
+            fails: 2,
+            calls: Mutex::new(0),
+        });
+        let l = HttpLookup::with_fetch(f.clone(), "https://lookup.example.com/lookup")
+            .with_delays(vec![Duration::ZERO; 3]);
+        assert!(
+            l.present_in(&[686449807], "ru")
+                .await
+                .unwrap()
+                .ids
+                .contains(&686449807)
+        );
         assert_eq!(*f.calls.lock().unwrap(), 3);
     }
 
     #[tokio::test]
     async fn persistent_failure_is_error_after_four_calls() {
-        let f = Arc::new(FlakyFetch { fails: 99, calls: Mutex::new(0) });
-        let l = HttpLookup::with_fetch(f.clone(), "https://lookup.example.com/lookup").with_delays(vec![Duration::ZERO; 3]);
-        assert_eq!(l.present_in(&[1], "ru").await, Err(AppError::AppleUnavailable { status: Some(503) }));
+        let f = Arc::new(FlakyFetch {
+            fails: 99,
+            calls: Mutex::new(0),
+        });
+        let l = HttpLookup::with_fetch(f.clone(), "https://lookup.example.com/lookup")
+            .with_delays(vec![Duration::ZERO; 3]);
+        assert_eq!(
+            l.present_in(&[1], "ru").await,
+            Err(AppError::AppleUnavailable { status: Some(503) })
+        );
         assert_eq!(*f.calls.lock().unwrap(), 4);
     }
 
@@ -392,14 +550,24 @@ mod tests {
         }
     }
     fn fixture(name: &str) -> String {
-        std::fs::read_to_string(format!("{}/tests/fixtures/lookup/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+        std::fs::read_to_string(format!(
+            "{}/tests/fixtures/lookup/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
     }
     #[test]
     fn artwork_parses_lookup() {
         let got = parse_artwork(&fixture("lookup-us.json")).unwrap();
-        assert!(got.iter().any(|(id, u)| *id == 686449807 && u.starts_with("https://is1-ssl.mzstatic.com/")));
+        assert!(
+            got.iter()
+                .any(|(id, u)| *id == 686449807 && u.starts_with("https://is1-ssl.mzstatic.com/"))
+        );
         let body = r#"{"results":[{"trackId":1},{"trackId":2,"artworkUrl100":"http://example.com/a.jpg"},{"trackId":3,"artworkUrl100":"https://example.com/a.jpg"}]}"#;
-        assert_eq!(parse_artwork(body), Some(vec![(3, "https://example.com/a.jpg".to_string())]));
+        assert_eq!(
+            parse_artwork(body),
+            Some(vec![(3, "https://example.com/a.jpg".to_string())])
+        );
         // не ответ Lookup (страница входа в Wi-Fi, чужой JSON) — не «иконки нет»
         assert_eq!(parse_artwork("<html>"), None);
         assert_eq!(parse_artwork(r#"{"error":"x"}"#), None);
@@ -415,11 +583,21 @@ mod tests {
     }
     impl UrlFetch {
         fn new() -> Self {
-            Self { urls: Mutex::new(vec![]), fail: None, ru: vec![], portal: false }
+            Self {
+                urls: Mutex::new(vec![]),
+                fail: None,
+                ru: vec![],
+                portal: false,
+            }
         }
         fn ids(url: &str) -> Vec<i64> {
             let ids = url.strip_prefix(&format!("{LOOKUP_URL}?id=")).unwrap();
-            ids.split('&').next().unwrap().split(',').map(|x| x.parse().unwrap()).collect()
+            ids.split('&')
+                .next()
+                .unwrap()
+                .split(',')
+                .map(|x| x.parse().unwrap())
+                .collect()
         }
     }
     #[async_trait]
@@ -434,7 +612,14 @@ mod tests {
                 return Ok("<html>Войдите в сеть</html>".into());
             }
             let icons: Vec<String> = if url.contains("&country=ru&") {
-                ids.iter().filter(|id| self.ru.contains(id)).map(|id| format!(r#"{{"trackId":{id},"artworkUrl100":"https://example.com/{id}.jpg"}}"#)).collect()
+                ids.iter()
+                    .filter(|id| self.ru.contains(id))
+                    .map(|id| {
+                        format!(
+                            r#"{{"trackId":{id},"artworkUrl100":"https://example.com/{id}.jpg"}}"#
+                        )
+                    })
+                    .collect()
             } else if ids.contains(&320) {
                 vec![r#"{"trackId":320,"artworkUrl100":"https://example.com/a.jpg"}"#.into()]
             } else {
@@ -449,21 +634,38 @@ mod tests {
         let f = UrlFetch::new();
         let got = artwork(&f, &(1..=320).collect::<Vec<i64>>()).await;
         let urls = f.urls.lock().unwrap();
-        let us: Vec<Vec<i64>> = urls.iter().filter(|u| !u.contains("country=")).map(|u| UrlFetch::ids(u)).collect();
-        assert_eq!(us.iter().map(Vec::len).collect::<Vec<_>>(), vec![150, 150, 20]);
+        let us: Vec<Vec<i64>> = urls
+            .iter()
+            .filter(|u| !u.contains("country="))
+            .map(|u| UrlFetch::ids(u))
+            .collect();
+        assert_eq!(
+            us.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![150, 150, 20]
+        );
         assert_eq!(us.concat(), (1..=320).collect::<Vec<i64>>());
         assert!(urls.iter().all(|u| u.ends_with("&entity=software")));
         // без иконки — ещё раз в российском магазине, теми же пачками: 319 id → 150 + 150 + 19
-        let ru: Vec<usize> = urls.iter().filter(|u| u.contains("&country=ru&")).map(|u| UrlFetch::ids(u).len()).collect();
+        let ru: Vec<usize> = urls
+            .iter()
+            .filter(|u| u.contains("&country=ru&"))
+            .map(|u| UrlFetch::ids(u).len())
+            .collect();
         assert_eq!(ru, vec![150, 150, 19]);
-        assert_eq!(got.found.get(&320).map(String::as_str), Some("https://example.com/a.jpg"));
+        assert_eq!(
+            got.found.get(&320).map(String::as_str),
+            Some("https://example.com/a.jpg")
+        );
         assert_eq!(got.answered.len(), 320);
         assert!(!got.failed);
     }
 
     #[tokio::test]
     async fn artwork_stops_after_the_first_failed_batch() {
-        let f = UrlFetch { fail: Some(151), ..UrlFetch::new() };
+        let f = UrlFetch {
+            fail: Some(151),
+            ..UrlFetch::new()
+        };
         let got = artwork(&f, &(1..=320).collect::<Vec<i64>>()).await;
         let urls = f.urls.lock().unwrap();
         // 1-я пачка ответила, 2-я упала: 3-й и российского прохода нет
@@ -475,9 +677,15 @@ mod tests {
 
     #[tokio::test]
     async fn artwork_asks_the_russian_store_for_ru_only_apps() {
-        let f = UrlFetch { ru: vec![7], ..UrlFetch::new() };
+        let f = UrlFetch {
+            ru: vec![7],
+            ..UrlFetch::new()
+        };
         let got = artwork(&f, &[7, 8]).await;
-        assert_eq!(got.found.get(&7).map(String::as_str), Some("https://example.com/7.jpg"));
+        assert_eq!(
+            got.found.get(&7).map(String::as_str),
+            Some("https://example.com/7.jpg")
+        );
         assert!(!got.found.contains_key(&8));
         let mut answered = got.answered.clone();
         answered.sort();
@@ -489,7 +697,10 @@ mod tests {
 
     #[tokio::test]
     async fn artwork_portal_page_is_not_an_answer() {
-        let f = UrlFetch { portal: true, ..UrlFetch::new() };
+        let f = UrlFetch {
+            portal: true,
+            ..UrlFetch::new()
+        };
         let got = artwork(&f, &[1, 2]).await;
         assert!(got.failed);
         assert!(got.answered.is_empty());
@@ -501,20 +712,34 @@ mod tests {
         let now = Instant::now();
         assert!(icons_net_allowed(now, None));
         assert!(!icons_net_allowed(now, Some(now + Duration::from_secs(1))));
-        assert!(icons_net_allowed(now + Duration::from_secs(1), Some(now + Duration::from_secs(1))));
+        assert!(icons_net_allowed(
+            now + Duration::from_secs(1),
+            Some(now + Duration::from_secs(1))
+        ));
     }
 
     #[tokio::test]
     async fn cached_icons_waits_after_a_failed_batch() {
-        let f = UrlFetch { fail: Some(1), ..UrlFetch::new() };
+        let f = UrlFetch {
+            fail: Some(1),
+            ..UrlFetch::new()
+        };
         let cache = Mutex::new(HashMap::new());
         let until = Mutex::new(None);
         let t0 = Instant::now();
-        assert!(cached_icons(&f, &cache, &until, &[1, 320], t0).await.is_empty());
+        assert!(
+            cached_icons(&f, &cache, &until, &[1, 320], t0)
+                .await
+                .is_empty()
+        );
         assert_eq!(f.urls.lock().unwrap().len(), 1);
         assert_eq!(*until.lock().unwrap(), Some(t0 + ICONS_BACKOFF));
         // в паузе — только кэш, к Apple не идём
-        assert!(cached_icons(&f, &cache, &until, &[1, 320], t0 + Duration::from_secs(30)).await.is_empty());
+        assert!(
+            cached_icons(&f, &cache, &until, &[1, 320], t0 + Duration::from_secs(30))
+                .await
+                .is_empty()
+        );
         assert_eq!(f.urls.lock().unwrap().len(), 1);
         assert!(cache.lock().unwrap().is_empty());
         // пауза кончилась — спрашиваем снова
@@ -538,14 +763,24 @@ mod tests {
     }
 
     fn lookup(body: Result<String, AppError>) -> (HttpLookup, Arc<FakeFetch>) {
-        let f = Arc::new(FakeFetch { body, urls: Mutex::new(vec![]) });
-        (HttpLookup::with_fetch(f.clone(), "https://lookup.example.com/lookup").with_delays(vec![]), f)
+        let f = Arc::new(FakeFetch {
+            body,
+            urls: Mutex::new(vec![]),
+        });
+        (
+            HttpLookup::with_fetch(f.clone(), "https://lookup.example.com/lookup")
+                .with_delays(vec![]),
+            f,
+        )
     }
 
     #[tokio::test]
     async fn removed_app_absent_present_app_listed() {
         let (l, _) = lookup(Ok(fixture("lookup-ru.json")));
-        let got = l.present_in(&[492224193, 564177498, 686449807], "ru").await.unwrap();
+        let got = l
+            .present_in(&[492224193, 564177498, 686449807], "ru")
+            .await
+            .unwrap();
         assert!(got.ids.contains(&686449807));
         assert!(!got.ids.contains(&492224193));
         // размер из того же ответа: строкой у Apple
@@ -586,10 +821,22 @@ mod tests {
             parse_name(&fixture("lookup-us.json"), 686449807),
             Some(("Telegram Messenger".into(), "ph.telegra.Telegraph".into()))
         );
-        assert_eq!(parse_name(&fixture("lookup-us.json"), 1), None, "чужой trackId");
-        assert_eq!(parse_name(&fixture("lookup-ru-removed.json"), 492224193), None, "пустой results");
+        assert_eq!(
+            parse_name(&fixture("lookup-us.json"), 1),
+            None,
+            "чужой trackId"
+        );
+        assert_eq!(
+            parse_name(&fixture("lookup-ru-removed.json"), 492224193),
+            None,
+            "пустой results"
+        );
         assert_eq!(parse_name("<html>", 1), None);
-        assert_eq!(parse_name(r#"{"results":[{"trackId":5,"trackName":"  "}]}"#, 5), None, "пустое имя");
+        assert_eq!(
+            parse_name(r#"{"results":[{"trackId":5,"trackName":"  "}]}"#, 5),
+            None,
+            "пустое имя"
+        );
     }
 
     #[test]
@@ -611,9 +858,15 @@ mod tests {
     #[tokio::test]
     async fn fetch_error_propagates_and_bad_json_is_unknown() {
         let (l, _) = lookup(Err(AppError::AppleUnavailable { status: Some(503) }));
-        assert_eq!(l.present_in(&[1], "ru").await, Err(AppError::AppleUnavailable { status: Some(503) }));
+        assert_eq!(
+            l.present_in(&[1], "ru").await,
+            Err(AppError::AppleUnavailable { status: Some(503) })
+        );
         let (l, _) = lookup(Ok("<html>".into()));
-        assert!(matches!(l.present_in(&[1], "ru").await, Err(AppError::Unknown { .. })));
+        assert!(matches!(
+            l.present_in(&[1], "ru").await,
+            Err(AppError::Unknown { .. })
+        ));
     }
 
     #[test]
@@ -622,14 +875,53 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                StoreApp { track_id: 1000000001, name: "Пример Банк".into(), bundle_id: "com.example.bank".into(), version: "3.2.1".into(), size: Some(104857600), ipad_only: false, seller: "Example LLC".into(), min_os: None },
-                StoreApp { track_id: 1000000002, name: "Пример Почта".into(), bundle_id: "com.example.mail".into(), version: "1.0".into(), size: Some(52428800), ipad_only: false, seller: String::new(), min_os: None },
-                StoreApp { track_id: 1000000003, name: "Пример для iPad".into(), bundle_id: "com.example.pad".into(), version: "2.0".into(), size: None, ipad_only: true, seller: String::new(), min_os: None },
-                StoreApp { track_id: 1000000006, name: "Посторонний".into(), bundle_id: "com.example.other".into(), version: "5.0".into(), size: None, ipad_only: false, seller: "Other Inc".into(), min_os: None },
+                StoreApp {
+                    track_id: 1000000001,
+                    name: "Пример Банк".into(),
+                    bundle_id: "com.example.bank".into(),
+                    version: "3.2.1".into(),
+                    size: Some(104857600),
+                    ipad_only: false,
+                    seller: "Example LLC".into(),
+                    min_os: None
+                },
+                StoreApp {
+                    track_id: 1000000002,
+                    name: "Пример Почта".into(),
+                    bundle_id: "com.example.mail".into(),
+                    version: "1.0".into(),
+                    size: Some(52428800),
+                    ipad_only: false,
+                    seller: String::new(),
+                    min_os: None
+                },
+                StoreApp {
+                    track_id: 1000000003,
+                    name: "Пример для iPad".into(),
+                    bundle_id: "com.example.pad".into(),
+                    version: "2.0".into(),
+                    size: None,
+                    ipad_only: true,
+                    seller: String::new(),
+                    min_os: None
+                },
+                StoreApp {
+                    track_id: 1000000006,
+                    name: "Посторонний".into(),
+                    bundle_id: "com.example.other".into(),
+                    version: "5.0".into(),
+                    size: None,
+                    ipad_only: false,
+                    seller: "Other Inc".into(),
+                    min_os: None
+                },
             ],
             "без trackId и без имени — пропущены"
         );
-        assert!(matches!(parse_search("<html>"), Err(AppError::Unknown { .. })));
+        assert!(matches!(
+            parse_search("<html>"),
+            Err(AppError::Unknown { .. })
+        ));
         assert!(matches!(parse_search("{}"), Err(AppError::Unknown { .. })));
     }
 
@@ -643,13 +935,63 @@ mod tests {
 
     #[tokio::test]
     async fn search_short_term_makes_no_request_and_errors_propagate() {
-        let f = FakeFetch { body: Ok(fixture("search-synthetic.json")), urls: Mutex::new(vec![]) };
+        let f = FakeFetch {
+            body: Ok(fixture("search-synthetic.json")),
+            urls: Mutex::new(vec![]),
+        };
         assert_eq!(search(&f, "  сб ").await, Ok(vec![]));
         assert!(f.urls.lock().unwrap().is_empty());
         let got = search(&f, " пример ").await.unwrap();
         assert_eq!(got.len(), 4);
-        assert_eq!(f.urls.lock().unwrap().as_slice(), [format!("{SEARCH_URL}?term=%D0%BF%D1%80%D0%B8%D0%BC%D0%B5%D1%80&country=ru&entity=software&limit=50")]);
-        let f = FakeFetch { body: Err(AppError::AppleUnavailable { status: None }), urls: Mutex::new(vec![]) };
-        assert_eq!(search(&f, "пример").await, Err(AppError::AppleUnavailable { status: None }));
+        assert_eq!(
+            f.urls.lock().unwrap().as_slice(),
+            [format!(
+                "{SEARCH_URL}?term=%D0%BF%D1%80%D0%B8%D0%BC%D0%B5%D1%80&country=ru&entity=software&limit=50"
+            )]
+        );
+        let f = FakeFetch {
+            body: Err(AppError::AppleUnavailable { status: None }),
+            urls: Mutex::new(vec![]),
+        };
+        assert_eq!(
+            search(&f, "пример").await,
+            Err(AppError::AppleUnavailable { status: None })
+        );
+    }
+
+    struct RoutingFetch {
+        urls: Mutex<Vec<String>>,
+        ru_empty: bool,
+    }
+    #[async_trait]
+    impl Fetch for RoutingFetch {
+        async fn get(&self, url: &str) -> Result<String, AppError> {
+            self.urls.lock().unwrap().push(url.into());
+            if url.contains("country=ru") && self.ru_empty {
+                return Ok(r#"{"results":[]}"#.into());
+            }
+            Ok(fixture("lookup-us.json"))
+        }
+    }
+
+    #[tokio::test]
+    async fn identifier_apps_and_bundle_item_fall_back_to_global_and_trim() {
+        let f = RoutingFetch {
+            urls: Mutex::new(vec![]),
+            ru_empty: true,
+        };
+        let id = bundle_item(&f, "  PH.TELEGRA.TELEGRAPH  ").await.unwrap();
+        assert_eq!(id, Some(686449807));
+        {
+            let urls = f.urls.lock().unwrap();
+            assert_eq!(urls.len(), 2);
+            assert!(urls[0].contains("bundleId=PH.TELEGRA.TELEGRAPH&country=ru"));
+            assert!(!urls[1].contains("country="));
+        }
+
+        assert_eq!(bundle_item(&f, "   ").await.unwrap(), None);
+        let by_id = identifier_apps(&f, " 686449807 ", true).await.unwrap();
+        assert_eq!(by_id.len(), 1);
+        assert_eq!(by_id[0].track_id, 686449807);
     }
 }

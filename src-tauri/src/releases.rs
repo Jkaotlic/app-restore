@@ -26,9 +26,17 @@ pub fn available(a: &RemovedApp) -> bool {
 /// trackId записей, которые стали доступны с прежнего каталога: новые или раньше недоступные.
 /// Порядок свежего каталога, без повторов.
 pub fn new_releases(before: &[RemovedApp], after: &[RemovedApp]) -> Vec<i64> {
-    let was: HashSet<i64> = before.iter().filter(|a| available(a)).map(|a| a.track_id).collect();
+    let was: HashSet<i64> = before
+        .iter()
+        .filter(|a| available(a))
+        .map(|a| a.track_id)
+        .collect();
     let mut seen = HashSet::new();
-    after.iter().filter(|a| available(a) && !was.contains(&a.track_id) && seen.insert(a.track_id)).map(|a| a.track_id).collect()
+    after
+        .iter()
+        .filter(|a| available(a) && !was.contains(&a.track_id) && seen.insert(a.track_id))
+        .map(|a| a.track_id)
+        .collect()
 }
 
 /// Итог сравнения каталогов. `Notify` — был годный прежний кэш: новые выпуски, о них говорим.
@@ -63,28 +71,44 @@ pub type Notified = HashMap<i64, u64>;
 /// Из новых — те, о которых ещё не говорили.
 pub fn to_notify(new: &[i64], notified: &Notified) -> Vec<i64> {
     let mut seen = HashSet::new();
-    new.iter().copied().filter(|id| !notified.contains_key(id) && seen.insert(*id)).collect()
+    new.iter()
+        .copied()
+        .filter(|id| !notified.contains_key(id) && seen.insert(*id))
+        .collect()
 }
 
 /// Плитки с бейджем «Новое»: сказали не раньше `BADGE_SECS` назад. По возрастанию.
 pub fn badge_ids(notified: &Notified, now: u64) -> Vec<i64> {
-    let mut v: Vec<i64> = notified.iter().filter(|(_, at)| now.saturating_sub(**at) < BADGE_SECS).map(|(id, _)| *id).collect();
+    let mut v: Vec<i64> = notified
+        .iter()
+        .filter(|(_, at)| now.saturating_sub(**at) < BADGE_SECS)
+        .map(|(id, _)| *id)
+        .collect();
     v.sort_unstable();
     v
 }
 
 /// Заголовок и текст уведомления по названиям новых выпусков (`None` — говорить не о чем).
 pub fn notice(names: &[String]) -> Option<(String, String)> {
-    const TAIL: &str = "Возьмите его в App Store на iPhone, пока не убрали: программа потом сохранит копию.";
-    const TAIL_MANY: &str = "Возьмите их в App Store на iPhone, пока не убрали: программа потом сохранит копии.";
+    const TAIL: &str =
+        "Возьмите его в App Store на iPhone, пока не убрали: программа потом сохранит копию.";
+    const TAIL_MANY: &str =
+        "Возьмите их в App Store на iPhone, пока не убрали: программа потом сохранит копии.";
     match names {
         [] => None,
         [one] => Some((format!("Вышел новый выпуск: {one}"), TAIL.into())),
         many => {
             let shown = many[..many.len().min(NAMES_IN_NOTICE)].join(", ");
             let more = many.len().saturating_sub(NAMES_IN_NOTICE);
-            let list = if more > 0 { format!("{shown} и ещё {more}.") } else { format!("{shown}.") };
-            Some((format!("Вышли новые выпуски: {}", many.len()), format!("{list} {TAIL_MANY}")))
+            let list = if more > 0 {
+                format!("{shown} и ещё {more}.")
+            } else {
+                format!("{shown}.")
+            };
+            Some((
+                format!("Вышли новые выпуски: {}", many.len()),
+                format!("{list} {TAIL_MANY}"),
+            ))
         }
     }
 }
@@ -109,10 +133,21 @@ impl NotifiedStore {
     pub fn open(path: PathBuf) -> Self {
         let text = std::fs::read_to_string(&path).ok();
         let file = text.as_deref().and_then(|t| {
-            serde_json::from_str::<StoreFile>(t).ok().or_else(|| serde_json::from_str::<Notified>(t).ok().map(|ids| StoreFile { app_version: None, ids }))
+            serde_json::from_str::<StoreFile>(t).ok().or_else(|| {
+                serde_json::from_str::<Notified>(t)
+                    .ok()
+                    .map(|ids| StoreFile {
+                        app_version: None,
+                        ids,
+                    })
+            })
         });
         let (version, data) = file.map(|f| (f.app_version, f.ids)).unwrap_or_default();
-        Self { path, data: Mutex::new(data), version: Mutex::new(version) }
+        Self {
+            path,
+            data: Mutex::new(data),
+            version: Mutex::new(version),
+        }
     }
 
     /// Программа обновилась (или файла не было) с последнего сравнения каталогов.
@@ -127,8 +162,13 @@ impl NotifiedStore {
     }
 
     fn save(&self, ids: &Notified) {
-        let file = StoreFile { app_version: self.version.lock().unwrap().clone(), ids: ids.clone() };
-        let r = serde_json::to_vec(&file).map_err(|e| e.to_string()).and_then(|b| crate::accounts::write_atomic(&self.path, &b));
+        let file = StoreFile {
+            app_version: self.version.lock().unwrap().clone(),
+            ids: ids.clone(),
+        };
+        let r = serde_json::to_vec(&file)
+            .map_err(|e| e.to_string())
+            .and_then(|b| crate::accounts::write_atomic(&self.path, &b));
         if let Err(e) = r {
             crate::log::write("notified releases", &e);
         }
@@ -154,9 +194,15 @@ impl NotifiedStore {
 
 /// Названия по trackId из каталога (неизвестный — пропускается), в порядке `ids`.
 pub fn names(ids: &[i64], catalog: &[RemovedApp]) -> Vec<String> {
-    let by_id: HashMap<i64, &str> = catalog.iter().map(|a| (a.track_id, a.name.as_str())).collect();
+    let by_id: HashMap<i64, &str> = catalog
+        .iter()
+        .map(|a| (a.track_id, a.name.as_str()))
+        .collect();
     let mut seen = HashSet::new();
-    ids.iter().filter(|id| seen.insert(**id)).filter_map(|id| by_id.get(id).map(|n| n.to_string())).collect()
+    ids.iter()
+        .filter(|id| seen.insert(**id))
+        .filter_map(|id| by_id.get(id).map(|n| n.to_string()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -214,9 +260,17 @@ mod tests {
 
     #[test]
     fn no_previous_cache_is_a_silent_baseline() {
-        let after = vec![app(1, "А", Some("back_in_store"), false), app(2, "Б", None, false), app(3, "В", None, true), app(4, "Г", Some("removed"), true)];
+        let after = vec![
+            app(1, "А", Some("back_in_store"), false),
+            app(2, "Б", None, false),
+            app(3, "В", None, true),
+            app(4, "Г", Some("removed"), true),
+        ];
         assert_eq!(signal(None, &after), Signal::Baseline(vec![1, 3]));
-        assert_eq!(signal(Some(&after[1..2]), &after), Signal::Notify(vec![1, 3]));
+        assert_eq!(
+            signal(Some(&after[1..2]), &after),
+            Signal::Notify(vec![1, 3])
+        );
         assert_eq!(signal(Some(&after), &after), Signal::Notify(vec![]));
         // точка отсчёта записана без бейджа, и потом о тех же записях не говорят
         let t = tempfile::tempdir().unwrap();
@@ -238,7 +292,13 @@ mod tests {
     #[test]
     fn badges_last_two_weeks() {
         let now = 10_000_000;
-        let told: Notified = [(3, now - BADGE_SECS), (1, now - BADGE_SECS + 1), (2, now), (4, now + 50)].into();
+        let told: Notified = [
+            (3, now - BADGE_SECS),
+            (1, now - BADGE_SECS + 1),
+            (2, now),
+            (4, now + 50),
+        ]
+        .into();
         assert_eq!(badge_ids(&told, now), vec![1, 2, 4]);
     }
 
@@ -249,9 +309,13 @@ mod tests {
         assert_eq!(title, "Вышел новый выпуск: СБОЛ");
         assert!(body.contains("App Store"), "{body}");
         assert!(body.contains("Возьмите его"), "{body}");
-        let (title, body) = notice(&["А".into(), "Б".into(), "В".into(), "Г".into(), "Д".into()]).unwrap();
+        let (title, body) =
+            notice(&["А".into(), "Б".into(), "В".into(), "Г".into(), "Д".into()]).unwrap();
         assert_eq!(title, "Вышли новые выпуски: 5");
-        assert!(body.contains("Возьмите их") && !body.contains(" его "), "{body}");
+        assert!(
+            body.contains("Возьмите их") && !body.contains(" его "),
+            "{body}"
+        );
         assert!(body.starts_with("А, Б, В и ещё 2."), "{body}");
         let (_, body) = notice(&["А".into(), "Б".into()]).unwrap();
         assert!(body.starts_with("А, Б."), "{body}");
@@ -260,7 +324,10 @@ mod tests {
     #[test]
     fn names_from_catalog_in_order() {
         let cat = vec![app(1, "А", None, false), app(2, "Б", None, true)];
-        assert_eq!(names(&[2, 9, 1, 2], &cat), vec!["Б".to_string(), "А".to_string()]);
+        assert_eq!(
+            names(&[2, 9, 1, 2], &cat),
+            vec!["Б".to_string(), "А".to_string()]
+        );
     }
 
     #[test]
@@ -286,9 +353,18 @@ mod tests {
         let s = NotifiedStore::open(path.clone());
         assert!(s.upgraded("0.3.0"));
         assert_eq!(s.badges(600), vec![10], "old records are kept");
-        assert_eq!(quiet_after_upgrade(Signal::Notify(vec![11, 12]), true), Signal::Baseline(vec![11, 12]));
-        assert_eq!(quiet_after_upgrade(Signal::Notify(vec![11]), false), Signal::Notify(vec![11]));
-        assert_eq!(quiet_after_upgrade(Signal::Baseline(vec![11]), false), Signal::Baseline(vec![11]));
+        assert_eq!(
+            quiet_after_upgrade(Signal::Notify(vec![11, 12]), true),
+            Signal::Baseline(vec![11, 12])
+        );
+        assert_eq!(
+            quiet_after_upgrade(Signal::Notify(vec![11]), false),
+            Signal::Notify(vec![11])
+        );
+        assert_eq!(
+            quiet_after_upgrade(Signal::Baseline(vec![11]), false),
+            Signal::Baseline(vec![11])
+        );
         s.set_version("0.3.0");
         let again = NotifiedStore::open(path.clone());
         assert!(!again.upgraded("0.3.0"));

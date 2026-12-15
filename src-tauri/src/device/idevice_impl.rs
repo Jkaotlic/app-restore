@@ -1,8 +1,10 @@
 //! Тонкий адаптер к USB: usbmuxd -> lockdown -> AFC (`PublicStaging`) -> installation_proxy.
 //! Логики здесь нет, всё проверяемое лежит в `device/mod.rs`. Проверено вживую (iOS 27.0.1;
 //! iOS 15.8.8 — неактивированный iPad отказывает в installation_proxy, см. `explain`).
-use super::{CONNECT_LIMIT, BROWSE_LIMIT, INSTALL_LIMIT, deadline, 
-    DeviceHub, InstalledApp, PhoneInfo, installed_from_browse, install_percent, map_install_error, map_service_error, merge_probes, needs_activation_check, open_local, staging_path, upload_percent,
+use super::{
+    BROWSE_LIMIT, CONNECT_LIMIT, DeviceHub, INSTALL_LIMIT, InstalledApp, PhoneInfo, deadline,
+    install_percent, installed_from_browse, map_install_error, map_service_error, merge_probes,
+    needs_activation_check, open_local, staging_path, upload_percent,
 };
 use crate::errors::AppError;
 use async_trait::async_trait;
@@ -37,11 +39,17 @@ fn app_err(e: IdeviceError) -> AppError {
 async fn explain(provider: &dyn IdeviceProvider, e: IdeviceError) -> AppError {
     let raw = raw(&e);
     let state = if needs_activation_check(&raw) {
-        tokio::time::timeout(CONNECT_LIMIT, activation_state(provider)).await.ok().flatten()
+        tokio::time::timeout(CONNECT_LIMIT, activation_state(provider))
+            .await
+            .ok()
+            .flatten()
     } else {
         None
     };
-    crate::log::write("device", &format!("service error: {raw}; ActivationState={state:?}"));
+    crate::log::write(
+        "device",
+        &format!("service error: {raw}; ActivationState={state:?}"),
+    );
     map_service_error(&raw, state.as_deref())
 }
 
@@ -49,13 +57,18 @@ async fn activation_state(provider: &dyn IdeviceProvider) -> Option<String> {
     let mut lockdown = LockdownClient::connect(provider).await.ok()?;
     let pairing = provider.get_pairing_file().await.ok()?;
     lockdown.start_session(&pairing).await.ok()?;
-    Some(text(lockdown.get_value(Some("ActivationState"), None).await)).filter(|s| !s.is_empty())
+    Some(text(
+        lockdown.get_value(Some("ActivationState"), None).await,
+    ))
+    .filter(|s| !s.is_empty())
 }
 
 /// usbmuxd не отвечает: на Windows нет службы «Apple Mobile Device» (Apple Devices), на Mac его
 /// сокет есть всегда, поэтому там это просто «телефона нет».
 fn mux_err(_e: IdeviceError) -> AppError {
-    AppError::DeviceNotFound { drivers_missing: cfg!(windows) }
+    AppError::DeviceNotFound {
+        drivers_missing: cfg!(windows),
+    }
 }
 
 async fn connect_mux() -> Result<UsbmuxdConnection, AppError> {
@@ -67,7 +80,9 @@ fn is_usb(d: &UsbmuxdDevice) -> bool {
 }
 
 fn text(v: Result<plist::Value, IdeviceError>) -> String {
-    v.ok().and_then(|p| p.as_string().map(str::to_string)).unwrap_or_default()
+    v.ok()
+        .and_then(|p| p.as_string().map(str::to_string))
+        .unwrap_or_default()
 }
 
 /// Один телефон: lockdown и четыре поля. Ошибка относится только к этому устройству.
@@ -88,7 +103,10 @@ async fn probe(dev: UsbmuxdDevice) -> Result<PhoneInfo, AppError> {
 impl DeviceHub for IdeviceHub {
     async fn list(&self) -> Result<Vec<PhoneInfo>, AppError> {
         let mut mux = deadline(CONNECT_LIMIT, "usbmuxd", connect_mux()).await?;
-        let devices = deadline(CONNECT_LIMIT, "devices", async { mux.get_devices().await.map_err(app_err) }).await?;
+        let devices = deadline(CONNECT_LIMIT, "devices", async {
+            mux.get_devices().await.map_err(app_err)
+        })
+        .await?;
         let mut probes = vec![];
         for dev in devices.into_iter().filter(is_usb) {
             // зависший телефон — сбой только его пробы, остальные в списке
@@ -101,10 +119,17 @@ impl DeviceHub for IdeviceHub {
         // Локальный диск проверяем до обращения к телефону.
         let (file, total) = open_local(ipa).await?;
         let mut mux = deadline(CONNECT_LIMIT, "usbmuxd", connect_mux()).await?;
-        let dev = deadline(CONNECT_LIMIT, "device", async { mux.get_device(udid).await.map_err(app_err) }).await?;
+        let dev = deadline(CONNECT_LIMIT, "device", async {
+            mux.get_device(udid).await.map_err(app_err)
+        })
+        .await?;
         let provider = dev.to_provider(UsbmuxdAddr::default(), LABEL);
         let remote = staging_path(ipa);
-        let mut afc = match deadline(CONNECT_LIMIT, "afc", async { Ok(AfcClient::connect(&provider).await) }).await? {
+        let mut afc = match deadline(CONNECT_LIMIT, "afc", async {
+            Ok(AfcClient::connect(&provider).await)
+        })
+        .await?
+        {
             Ok(afc) => afc,
             Err(e) => return Err(explain(&provider, e).await),
         };
@@ -123,6 +148,10 @@ impl DeviceHub for IdeviceHub {
     async fn installed(&self, udid: &str) -> Result<Vec<InstalledApp>, AppError> {
         deadline(BROWSE_LIMIT, "browse", self.browse(udid)).await
     }
+
+    async fn home_icons(&self, udid: &str) -> Result<Vec<super::home_screen::HomeIcon>, AppError> {
+        Self::home_icons(udid).await
+    }
 }
 
 impl IdeviceHub {
@@ -131,10 +160,22 @@ impl IdeviceHub {
             let mut mux = connect_mux().await?;
             let dev = mux.get_device(udid).await.map_err(app_err)?;
             let provider = dev.to_provider(UsbmuxdAddr::default(), LABEL);
-            let mut service = idevice::springboardservices::SpringBoardServicesClient::connect(&provider).await.map_err(app_err)?;
-            let state = service.get_icon_state(Some("2")).await.map_err(app_err)?;
-            super::home_screen::app_icons(&state).ok_or_else(|| AppError::DeviceRejected { reason: "iPhone вернул неизвестный формат экрана Домой".into() })
-        }).await
+            let mut service =
+                match idevice::springboardservices::SpringBoardServicesClient::connect(&provider)
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(e) => return Err(explain(&provider, e).await),
+                };
+            let state = match service.get_icon_state(Some("2")).await {
+                Ok(s) => s,
+                Err(e) => return Err(explain(&provider, e).await),
+            };
+            super::home_screen::app_icons(&state).ok_or_else(|| AppError::DeviceRejected {
+                reason: "iPhone вернул неизвестный формат экрана Домой".into(),
+            })
+        })
+        .await
     }
 
     async fn browse(&self, udid: &str) -> Result<Vec<InstalledApp>, AppError> {
@@ -146,10 +187,19 @@ impl IdeviceHub {
             Err(e) => return Err(explain(&provider, e).await),
         };
         let mut opts = plist::Dictionary::new();
-        opts.insert("ApplicationType".into(), plist::Value::String("User".into()));
-        let attrs = BROWSE_ATTRS.iter().map(|a| plist::Value::String(a.to_string())).collect();
+        opts.insert(
+            "ApplicationType".into(),
+            plist::Value::String("User".into()),
+        );
+        let attrs = BROWSE_ATTRS
+            .iter()
+            .map(|a| plist::Value::String(a.to_string()))
+            .collect();
         opts.insert("ReturnAttributes".into(), plist::Value::Array(attrs));
-        let list = proxy.browse(Some(plist::Value::Dictionary(opts))).await.map_err(app_err)?;
+        let list = proxy
+            .browse(Some(plist::Value::Dictionary(opts)))
+            .await
+            .map_err(app_err)?;
         Ok(installed_from_browse(&list))
     }
 }
@@ -225,7 +275,13 @@ mod tests {
     async fn list_smoke() {
         let r = IdeviceHub.list().await;
         println!("list -> {r:?}");
-        assert!(matches!(r, Ok(_) | Err(AppError::DeviceNotFound { .. } | AppError::DeviceNotTrusted | AppError::DeviceLocked)));
+        assert!(matches!(
+            r,
+            Ok(_)
+                | Err(AppError::DeviceNotFound { .. }
+                    | AppError::DeviceNotTrusted
+                    | AppError::DeviceLocked)
+        ));
     }
 
     /// Только чтение: Browse. Печатает лишь количество (список — личные данные владельца).
@@ -237,7 +293,11 @@ mod tests {
         let t = std::time::Instant::now();
         let apps = IdeviceHub.installed(&udid).await.expect("installed");
         let with_id = apps.iter().filter(|a| a.item_id.is_some()).count();
-        println!("installed: {} apps, {with_id} with itemId, {:?}", apps.len(), t.elapsed());
+        println!(
+            "installed: {} apps, {with_id} with itemId, {:?}",
+            apps.len(),
+            t.elapsed()
+        );
         assert!(!apps.is_empty());
     }
 
@@ -265,14 +325,25 @@ mod tests {
                 AccountMatch::Different { .. } => "Different",
                 AccountMatch::Unknown => "Unknown",
             };
-            println!("{udid}: {} apps, {with_buyer} with purchaser, vs dummy program -> {kind}", apps.len());
+            println!(
+                "{udid}: {} apps, {with_buyer} with purchaser, vs dummy program -> {kind}",
+                apps.len()
+            );
             accounts.push((udid.to_string(), acc));
         }
         for i in 0..accounts.len() {
             for j in i + 1..accounts.len() {
                 let (a, b) = (&accounts[i], &accounts[j]);
-                let same = matches!(account_match(a.1.as_deref(), b.1.as_deref().unwrap_or("")), AccountMatch::Same);
-                println!("{} vs {}: phone accounts {}", a.0, b.0, if same { "equal" } else { "differ or unknown" });
+                let same = matches!(
+                    account_match(a.1.as_deref(), b.1.as_deref().unwrap_or("")),
+                    AccountMatch::Same
+                );
+                println!(
+                    "{} vs {}: phone accounts {}",
+                    a.0,
+                    b.0,
+                    if same { "equal" } else { "differ or unknown" }
+                );
             }
         }
     }

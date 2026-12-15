@@ -2,6 +2,7 @@ docs/superpowers/
 .superpowers/
 target/
 node_modules/
+.worktrees/
 src-tauri/binaries/
 dist/
 fixtures-raw/

@@ -5,6 +5,7 @@ import { etaMinutes, overallText, remainingBytes, speedMeter, togglePause } from
 import { appleIdQuestion, jobRow, phoneStatus, retryJobVisible } from "./phone";
 
 register("done", () => {
+  const accountGeneration = state.account_generation;
   const big = h("div", { class: "big-ok" });
   const list = h("div", { class: "scroll" });
   const status = phoneStatus(() => onPhones());
@@ -67,13 +68,12 @@ register("done", () => {
     else questionBox.replaceChildren();
     // без ответа подпись нейтральная: «Установлено»
     const same = state.sameAppleId;
-    const email = state.run?.email ?? null;
     const now = Date.now();
     list.replaceChildren(
       ...jobs.map((j) => {
         const row = jobRow(
           j,
-          doneText(j.state, j.fromSaved, same, email, j.downloadOnly, waitLeft(j.waitUntil, now)),
+          doneText(j.state, j.fromSaved, same, j.downloadOnly, waitLeft(j.waitUntil, now)),
           safe(() => retryJobVisible(j, render)),
           j.downloadOnly,
         );
@@ -118,5 +118,15 @@ register("done", () => {
   const tick = setInterval(() => {
     if ([...state.jobs.values()].some((j) => j.state.kind === "waiting")) render();
   }, 1000);
-  return { el, onJob: render, onPhones, leave: () => clearInterval(tick) };
+  return {
+    el,
+    onJob: render,
+    onPhones,
+    onAccount: () => {
+      if (accountGeneration === state.account_generation) return;
+      if (!state.account) go("accounts");
+      else go(state.jobs.size ? "done" : "choose");
+    },
+    leave: () => clearInterval(tick),
+  };
 });

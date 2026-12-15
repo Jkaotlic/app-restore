@@ -1,4 +1,3 @@
-
 //! Установка ipa на iPhone по USB. Вся логика (разбор ошибок, проценты, имена) живёт здесь
 //! и тестируется; `idevice_impl` — тонкий адаптер к USB.
 use crate::errors::AppError;
@@ -6,8 +5,8 @@ use async_trait::async_trait;
 use std::path::Path;
 use tokio::sync::mpsc::Sender;
 
-pub mod idevice_impl;
 pub mod home_screen;
+pub mod idevice_impl;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PhoneInfo {
@@ -55,7 +54,12 @@ pub fn parse_itunes_metadata(bytes: &[u8]) -> Option<ItunesMeta> {
 /// То же из уже разобранного словаря (Browse иногда отдаёт iTunesMetadata словарём).
 pub fn itunes_meta(d: &plist::Dictionary) -> ItunesMeta {
     let int = |k: &str| d.get(k).and_then(plist_int);
-    let text = |v: Option<&plist::Value>| v.and_then(plist::Value::as_string).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let text = |v: Option<&plist::Value>| {
+        v.and_then(plist::Value::as_string)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
     let new_format = d
         .get("com.apple.iTunesStore.downloadInfo")
         .and_then(plist::Value::as_dictionary)
@@ -83,16 +87,33 @@ pub fn installed_from_browse(list: &[plist::Value]) -> Vec<InstalledApp> {
     list.iter()
         .filter_map(plist::Value::as_dictionary)
         .filter_map(|d| {
-            let text = |k: &str| d.get(k).and_then(plist::Value::as_string).map(str::trim).filter(|s| !s.is_empty());
+            let text = |k: &str| {
+                d.get(k)
+                    .and_then(plist::Value::as_string)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            };
             let bundle_id = text("CFBundleIdentifier")?.to_string();
-            let name = text("CFBundleDisplayName").or(text("CFBundleName")).unwrap_or(&bundle_id).to_string();
-            let version = text("CFBundleShortVersionString").or(text("CFBundleVersion")).unwrap_or_default().to_string();
+            let name = text("CFBundleDisplayName")
+                .or(text("CFBundleName"))
+                .unwrap_or(&bundle_id)
+                .to_string();
+            let version = text("CFBundleShortVersionString")
+                .or(text("CFBundleVersion"))
+                .unwrap_or_default()
+                .to_string();
             let meta = match d.get("iTunesMetadata") {
                 Some(plist::Value::Data(b)) => parse_itunes_metadata(b).unwrap_or_default(),
                 Some(plist::Value::Dictionary(m)) => itunes_meta(m),
                 _ => ItunesMeta::default(),
             };
-            Some(InstalledApp { bundle_id, name, version, item_id: meta.item_id, purchaser: meta.purchaser })
+            Some(InstalledApp {
+                bundle_id,
+                name,
+                version,
+                item_id: meta.item_id,
+                purchaser: meta.purchaser,
+            })
         })
         .collect()
 }
@@ -126,14 +147,19 @@ pub fn phone_account(installed: &[InstalledApp]) -> Option<String> {
 pub enum AccountMatch {
     Same,
     /// `phone` — полный адрес: показывать только через `mask_email`.
-    Different { phone: String },
+    Different {
+        phone: String,
+    },
     /// Определить не удалось: задаём вопрос.
     Unknown,
 }
 
 /// Адрес для сравнения: без регистра и пробелов.
 fn normalize_id(s: &str) -> String {
-    s.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect()
+    s.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 pub fn account_match(phone: Option<&str>, program: &str) -> AccountMatch {
@@ -143,7 +169,9 @@ pub fn account_match(phone: Option<&str>, program: &str) -> AccountMatch {
             if normalize_id(p) == program {
                 AccountMatch::Same
             } else {
-                AccountMatch::Different { phone: p.trim().to_string() }
+                AccountMatch::Different {
+                    phone: p.trim().to_string(),
+                }
             }
         }
         _ => AccountMatch::Unknown,
@@ -186,31 +214,48 @@ pub fn merge_probes(results: Vec<Result<PhoneInfo, AppError>>) -> Result<Vec<Pho
     if errors.contains(&AppError::DeviceNotTrusted) {
         return Err(AppError::DeviceNotTrusted);
     }
-    Err(errors.into_iter().next().unwrap_or(AppError::DeviceNotFound { drivers_missing: false }))
+    Err(errors
+        .into_iter()
+        .next()
+        .unwrap_or(AppError::DeviceNotFound {
+            drivers_missing: false,
+        }))
 }
 
 /// Открывает локальную ipa до обращения к телефону; ошибка диска — не вина телефона.
 pub async fn open_local(ipa: &Path) -> Result<(tokio::fs::File, u64), AppError> {
-    let local = |e: std::io::Error| AppError::Unknown { detail: format!("local file: {e}") };
+    let local = |e: std::io::Error| AppError::Unknown {
+        detail: format!("local file: {e}"),
+    };
     let f = tokio::fs::File::open(ipa).await.map_err(local)?;
     let len = f.metadata().await.map_err(local)?.len();
     Ok((f, len))
 }
 
 /// Телефон не ответил в срок (USB, usbmuxd, lockdown): понятный отказ вместо вечного ожидания.
-pub const NO_ANSWER: &str = "iPhone не ответил вовремя. Отключите кабель, подключите снова и попробуйте ещё раз";
+pub const NO_ANSWER: &str =
+    "iPhone не ответил вовремя. Отключите кабель, подключите снова и попробуйте ещё раз";
 pub const CONNECT_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 pub const BROWSE_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// Загрузка и установка целиком: большой ipa по USB 2 идёт минуты, не десятки минут.
 pub const INSTALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 
 /// `f` не дольше `limit`; дольше — `DeviceRejected(NO_ANSWER)`, шаг (`what`) — в журнал.
-pub async fn deadline<T>(limit: std::time::Duration, what: &str, f: impl std::future::Future<Output = Result<T, AppError>>) -> Result<T, AppError> {
+pub async fn deadline<T>(
+    limit: std::time::Duration,
+    what: &str,
+    f: impl std::future::Future<Output = Result<T, AppError>>,
+) -> Result<T, AppError> {
     match tokio::time::timeout(limit, f).await {
         Ok(r) => r,
         Err(_) => {
-            crate::log::write("device", &format!("{what}: no answer in {} s", limit.as_secs()));
-            Err(AppError::DeviceRejected { reason: NO_ANSWER.into() })
+            crate::log::write(
+                "device",
+                &format!("{what}: no answer in {} s", limit.as_secs()),
+            );
+            Err(AppError::DeviceRejected {
+                reason: NO_ANSWER.into(),
+            })
         }
     }
 }
@@ -223,13 +268,18 @@ pub trait DeviceHub: Send + Sync {
     async fn install(&self, udid: &str, ipa: &Path, progress: Sender<u8>) -> Result<(), AppError>;
     /// Что уже стоит на телефоне (только пользовательские приложения). Ничего не меняет.
     async fn installed(&self, udid: &str) -> Result<Vec<InstalledApp>, AppError>;
+    /// Значки экрана Домой (SpringBoard). Ничего не меняет.
+    async fn home_icons(&self, _udid: &str) -> Result<Vec<home_screen::HomeIcon>, AppError> {
+        Ok(vec![])
+    }
 }
 
 const NO_SPACE: &str = "На iPhone не хватает места";
 const BAD_IOS: &str = "Эта версия приложения не подходит для iOS на телефоне";
 const IPAD_ONLY: &str = "Это приложение только для iPad";
 /// usbmuxd видит телефон, а тот не пускает к себе: только что подключили или перезагружается.
-pub const NOT_READY: &str = "iPhone пока не отвечает. Разблокируйте его, подождите несколько секунд и попробуйте снова";
+pub const NOT_READY: &str =
+    "iPhone пока не отвечает. Разблокируйте его, подождите несколько секунд и попробуйте снова";
 
 /// Сырой текст ошибки -> `AppError`. Идентификаторы взяты из исходников idevice 0.1.68:
 /// `src/lib.rs` (`IdeviceError::from_device_error_type`: InvalidHostID, DeviceLocked,
@@ -254,15 +304,44 @@ pub fn map_install_error(raw: &str) -> AppError {
     ]) {
         AppError::DeviceNotTrusted
     } else if has(&["Usbmuxd(ConnectionRefused)"]) {
-        AppError::DeviceRejected { reason: NOT_READY.into() }
-    } else if has(&["PasswordProtected", "PasscodeLocked", "DeviceLocked", "device is locked", "device locked"]) {
+        AppError::DeviceRejected {
+            reason: NOT_READY.into(),
+        }
+    } else if has(&[
+        "PasswordProtected",
+        "PasscodeLocked",
+        "DeviceLocked",
+        "device is locked",
+        "device locked",
+    ]) {
         AppError::DeviceLocked
-    } else if has(&["InsufficientStorage", "NoSpaceLeft", "No space left", "not enough space", "not enough free space"]) {
-        AppError::DeviceRejected { reason: NO_SPACE.into() }
-    } else if has(&["DeviceFamilyNotSupported", "UIDeviceFamily", "DeviceFamily", "device family"]) {
-        AppError::DeviceRejected { reason: IPAD_ONLY.into() }
-    } else if has(&["DeviceOSVersionTooLow", "MinimumOSVersion", "IncorrectArchitecture"]) {
-        AppError::DeviceRejected { reason: BAD_IOS.into() }
+    } else if has(&[
+        "InsufficientStorage",
+        "NoSpaceLeft",
+        "No space left",
+        "not enough space",
+        "not enough free space",
+    ]) {
+        AppError::DeviceRejected {
+            reason: NO_SPACE.into(),
+        }
+    } else if has(&[
+        "DeviceFamilyNotSupported",
+        "UIDeviceFamily",
+        "DeviceFamily",
+        "device family",
+    ]) {
+        AppError::DeviceRejected {
+            reason: IPAD_ONLY.into(),
+        }
+    } else if has(&[
+        "DeviceOSVersionTooLow",
+        "MinimumOSVersion",
+        "IncorrectArchitecture",
+    ]) {
+        AppError::DeviceRejected {
+            reason: BAD_IOS.into(),
+        }
     } else if has(&[
         "ConnectionReset",
         "connection reset",
@@ -274,9 +353,13 @@ pub fn map_install_error(raw: &str) -> AppError {
         "device not found",
         "No such device",
     ]) {
-        AppError::DeviceNotFound { drivers_missing: false }
+        AppError::DeviceNotFound {
+            drivers_missing: false,
+        }
     } else {
-        AppError::DeviceRejected { reason: raw.to_string() }
+        AppError::DeviceRejected {
+            reason: raw.to_string(),
+        }
     }
 }
 
@@ -298,8 +381,12 @@ pub fn map_service_error(raw: &str, activation_state: Option<&str>) -> AppError 
         return map_install_error(raw);
     }
     match activation_state {
-        Some("Unactivated") => AppError::DeviceRejected { reason: NOT_ACTIVATED.into() },
-        _ => AppError::DeviceRejected { reason: SERVICE_UNAVAILABLE.into() },
+        Some("Unactivated") => AppError::DeviceRejected {
+            reason: NOT_ACTIVATED.into(),
+        },
+        _ => AppError::DeviceRejected {
+            reason: SERVICE_UNAVAILABLE.into(),
+        },
     }
 }
 
@@ -325,7 +412,11 @@ pub fn staging_path(ipa: &Path) -> String {
         .chars()
         .take_while(char::is_ascii_digit)
         .collect();
-    let stem = if digits.is_empty() { "app".to_string() } else { digits };
+    let stem = if digits.is_empty() {
+        "app".to_string()
+    } else {
+        digits
+    };
     format!("PublicStaging/{stem}.ipa")
 }
 
@@ -351,7 +442,10 @@ pub mod fake {
 
     impl FakeHub {
         pub fn new(behavior: Behavior) -> Self {
-            Self { behavior, calls: Mutex::new(vec![]) }
+            Self {
+                behavior,
+                calls: Mutex::new(vec![]),
+            }
         }
     }
 
@@ -363,8 +457,16 @@ pub mod fake {
         async fn installed(&self, _udid: &str) -> Result<Vec<InstalledApp>, AppError> {
             Ok(vec![])
         }
-        async fn install(&self, udid: &str, ipa: &Path, progress: Sender<u8>) -> Result<(), AppError> {
-            self.calls.lock().unwrap().push((udid.to_string(), ipa.to_path_buf()));
+        async fn install(
+            &self,
+            udid: &str,
+            ipa: &Path,
+            progress: Sender<u8>,
+        ) -> Result<(), AppError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((udid.to_string(), ipa.to_path_buf()));
             match &self.behavior {
                 Behavior::Ok => {
                     for p in [10u8, 60, 100] {
@@ -375,7 +477,9 @@ pub mod fake {
                 Behavior::DisconnectMidway => {
                     let _ = progress.send(10).await;
                     let _ = progress.send(30).await;
-                    Err(map_install_error("Socket(Os { code: 32, kind: BrokenPipe, message: \"Broken pipe\" })"))
+                    Err(map_install_error(
+                        "Socket(Os { code: 32, kind: BrokenPipe, message: \"Broken pipe\" })",
+                    ))
                 }
                 Behavior::Fail(e) => Err(e.clone()),
                 Behavior::Panic => panic!("fake hub panic"),
@@ -412,7 +516,13 @@ mod tests {
 
     #[test]
     fn locked_errors() {
-        for raw in ["PasswordProtected", "PasscodeLocked", "DeviceLocked", "device is locked", "device locked"] {
+        for raw in [
+            "PasswordProtected",
+            "PasscodeLocked",
+            "DeviceLocked",
+            "device is locked",
+            "device locked",
+        ] {
             assert_eq!(map_install_error(raw), AppError::DeviceLocked, "{raw}");
         }
     }
@@ -425,14 +535,26 @@ mod tests {
             "Afc(NoSpaceLeft)",
             "installation proxy operation failed: There is not enough space",
         ] {
-            assert_eq!(map_install_error(raw), rej("На iPhone не хватает места"), "{raw}");
+            assert_eq!(
+                map_install_error(raw),
+                rej("На iPhone не хватает места"),
+                "{raw}"
+            );
         }
     }
 
     #[test]
     fn incompatible_ios_errors() {
-        for raw in ["DeviceOSVersionTooLow", "MinimumOSVersion", "IncorrectArchitecture"] {
-            assert_eq!(map_install_error(raw), rej("Эта версия приложения не подходит для iOS на телефоне"), "{raw}");
+        for raw in [
+            "DeviceOSVersionTooLow",
+            "MinimumOSVersion",
+            "IncorrectArchitecture",
+        ] {
+            assert_eq!(
+                map_install_error(raw),
+                rej("Эта версия приложения не подходит для iOS на телефоне"),
+                "{raw}"
+            );
         }
     }
 
@@ -445,7 +567,11 @@ mod tests {
             "installation proxy operation failed: The UIDeviceFamily key in this app's Info.plist does not specify a value that is supported on this device.",
             "Operation failed: device family not supported",
         ] {
-            assert_eq!(map_install_error(raw), rej("Это приложение только для iPad"), "{raw}");
+            assert_eq!(
+                map_install_error(raw),
+                rej("Это приложение только для iPad"),
+                "{raw}"
+            );
         }
     }
 
@@ -459,7 +585,13 @@ mod tests {
             "Socket(Os { code: 19, kind: Uncategorized, message: \"No such device\" })",
             "Socket(Custom { kind: UnexpectedEof, error: \"failed to fill whole buffer\" })",
         ] {
-            assert_eq!(map_install_error(raw), AppError::DeviceNotFound { drivers_missing: false }, "{raw}");
+            assert_eq!(
+                map_install_error(raw),
+                AppError::DeviceNotFound {
+                    drivers_missing: false
+                },
+                "{raw}"
+            );
         }
     }
 
@@ -470,7 +602,8 @@ mod tests {
         let raw = "device refused connection / Usbmuxd(ConnectionRefused)";
         assert_eq!(map_install_error(raw), rej(NOT_READY));
         // отказ сокета самого usbmuxd — не это (его разбирает `mux_err`)
-        let sock = "Socket(Os { code: 61, kind: ConnectionRefused, message: \"Connection refused\" })";
+        let sock =
+            "Socket(Os { code: 61, kind: ConnectionRefused, message: \"Connection refused\" })";
         assert_ne!(map_install_error(sock), rej(NOT_READY));
     }
 
@@ -487,8 +620,14 @@ mod tests {
     #[test]
     fn pick_default_only_single_iphone() {
         let (ipad, a, b) = (ph("iPad", "i"), ph("iPhone", "a"), ph("iPhone", "b"));
-        assert_eq!(pick_default(&[ipad.clone(), a.clone()]).map(|p| p.udid.as_str()), Some("a"));
-        assert_eq!(pick_default(std::slice::from_ref(&a)).map(|p| p.udid.as_str()), Some("a"));
+        assert_eq!(
+            pick_default(&[ipad.clone(), a.clone()]).map(|p| p.udid.as_str()),
+            Some("a")
+        );
+        assert_eq!(
+            pick_default(std::slice::from_ref(&a)).map(|p| p.udid.as_str()),
+            Some("a")
+        );
         assert!(pick_default(&[ipad]).is_none());
         assert!(pick_default(&[a, b]).is_none());
         assert!(pick_default(&[]).is_none());
@@ -498,7 +637,10 @@ mod tests {
     fn merge_probes_skips_failed_devices() {
         let a = ph("iPhone", "a");
         let ipad_untrusted = Err(AppError::DeviceNotTrusted);
-        assert_eq!(merge_probes(vec![ipad_untrusted, Ok(a.clone())]), Ok(vec![a.clone()]));
+        assert_eq!(
+            merge_probes(vec![ipad_untrusted, Ok(a.clone())]),
+            Ok(vec![a.clone()])
+        );
         let other = Err(AppError::DeviceRejected { reason: "x".into() });
         assert_eq!(merge_probes(vec![Ok(a.clone()), other]), Ok(vec![a]));
         assert_eq!(merge_probes(vec![]), Ok(vec![]));
@@ -507,69 +649,122 @@ mod tests {
     #[test]
     fn merge_probes_all_failed() {
         let nt = || Err(AppError::DeviceNotTrusted);
-        assert_eq!(merge_probes(vec![nt(), nt()]), Err(AppError::DeviceNotTrusted));
+        assert_eq!(
+            merge_probes(vec![nt(), nt()]),
+            Err(AppError::DeviceNotTrusted)
+        );
         // вопрос «Доверять» — единственное, что человек может сделать сам: он важнее прочих сбоев
         let locked = Err(AppError::DeviceLocked);
-        assert_eq!(merge_probes(vec![locked.clone(), nt()]), Err(AppError::DeviceNotTrusted));
+        assert_eq!(
+            merge_probes(vec![locked.clone(), nt()]),
+            Err(AppError::DeviceNotTrusted)
+        );
         assert_eq!(merge_probes(vec![locked]), Err(AppError::DeviceLocked));
     }
 
     #[tokio::test]
     async fn deadline_turns_silence_into_clear_error() {
         let ms = std::time::Duration::from_millis;
-        assert_eq!(deadline(ms(50), "t", async { Ok::<_, AppError>(1) }).await, Ok(1));
+        assert_eq!(
+            deadline(ms(50), "t", async { Ok::<_, AppError>(1) }).await,
+            Ok(1)
+        );
         let hung = deadline(ms(50), "t", std::future::pending::<Result<(), AppError>>()).await;
-        assert_eq!(hung, Err(AppError::DeviceRejected { reason: NO_ANSWER.into() }));
-        assert_eq!(deadline(ms(50), "t", async { Err::<(), _>(AppError::DeviceLocked) }).await, Err(AppError::DeviceLocked));
+        assert_eq!(
+            hung,
+            Err(AppError::DeviceRejected {
+                reason: NO_ANSWER.into()
+            })
+        );
+        assert_eq!(
+            deadline(ms(50), "t", async { Err::<(), _>(AppError::DeviceLocked) }).await,
+            Err(AppError::DeviceLocked)
+        );
     }
 
     #[tokio::test]
     async fn open_local_missing_file_is_unknown() {
-        let e = open_local(Path::new("/nonexistent/1_a.ipa")).await.unwrap_err();
-        assert!(matches!(e, AppError::Unknown { ref detail } if detail.starts_with("local file: ")), "{e:?}");
+        let e = open_local(Path::new("/nonexistent/1_a.ipa"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e, AppError::Unknown { ref detail } if detail.starts_with("local file: ")),
+            "{e:?}"
+        );
         let t = tempfile::tempdir().unwrap();
         std::fs::write(t.path().join("1_a.ipa"), b"abc").unwrap();
         assert_eq!(open_local(&t.path().join("1_a.ipa")).await.unwrap().1, 3);
     }
 
     fn meta(dict: &[(&str, plist::Value)]) -> Vec<u8> {
-        let d: plist::Dictionary = dict.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+        let d: plist::Dictionary = dict
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
         let mut out = vec![];
-        plist::Value::Dictionary(d).to_writer_binary(&mut out).unwrap();
+        plist::Value::Dictionary(d)
+            .to_writer_binary(&mut out)
+            .unwrap();
         out
     }
 
     fn im(item: Option<i64>, ver: Option<i64>, purchaser: Option<&str>) -> ItunesMeta {
-        ItunesMeta { item_id: item, version_id: ver, purchaser: purchaser.map(str::to_string) }
+        ItunesMeta {
+            item_id: item,
+            version_id: ver,
+            purchaser: purchaser.map(str::to_string),
+        }
     }
 
     fn dict(pairs: &[(&str, plist::Value)]) -> plist::Value {
-        plist::Value::Dictionary(pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())
+        plist::Value::Dictionary(
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        )
     }
 
     /// Новый формат: downloadInfo.accountInfo.AppleID (живой образец 26.10, адрес заменён).
     fn download_info(apple_id: &str) -> plist::Value {
-        dict(&[("accountInfo", dict(&[("AppleID", plist::Value::String(apple_id.into())), ("DSPersonID", plist::Value::Integer(1.into()))]))])
+        dict(&[(
+            "accountInfo",
+            dict(&[
+                ("AppleID", plist::Value::String(apple_id.into())),
+                ("DSPersonID", plist::Value::Integer(1.into())),
+            ]),
+        )])
     }
 
     #[test]
     fn itunes_metadata_binary_plist() {
         let b = meta(&[
             ("itemId", plist::Value::Integer(492224193.into())),
-            ("softwareVersionExternalIdentifier", plist::Value::Integer(847801982.into())),
+            (
+                "softwareVersionExternalIdentifier",
+                plist::Value::Integer(847801982.into()),
+            ),
             ("itemName", plist::Value::String("СберБанк".into())),
         ]);
         assert_eq!(&b[..6], b"bplist");
-        assert_eq!(parse_itunes_metadata(&b), Some(im(Some(492224193), Some(847801982), None)));
+        assert_eq!(
+            parse_itunes_metadata(&b),
+            Some(im(Some(492224193), Some(847801982), None))
+        );
         let b = meta(&[("itemId", plist::Value::Integer(1.into()))]);
         assert_eq!(parse_itunes_metadata(&b), Some(im(Some(1), None, None)));
         // без itemId словарь всё равно разбирается; не словарь и мусор — нет
         assert_eq!(
-            parse_itunes_metadata(&meta(&[("softwareVersionExternalIdentifier", plist::Value::Integer(5.into()))])),
+            parse_itunes_metadata(&meta(&[(
+                "softwareVersionExternalIdentifier",
+                plist::Value::Integer(5.into())
+            )])),
             Some(im(None, Some(5), None))
         );
         let mut arr = vec![];
-        plist::Value::Array(vec![]).to_writer_binary(&mut arr).unwrap();
+        plist::Value::Array(vec![])
+            .to_writer_binary(&mut arr)
+            .unwrap();
         assert_eq!(parse_itunes_metadata(&arr), None);
         assert_eq!(parse_itunes_metadata(b"not a plist"), None);
         assert_eq!(parse_itunes_metadata(&[]), None);
@@ -579,23 +774,65 @@ mod tests {
     fn itunes_metadata_purchaser_both_formats() {
         let s = |v: &str| plist::Value::String(v.into());
         // новый формат
-        let b = meta(&[("itemId", plist::Value::Integer(7.into())), ("com.apple.iTunesStore.downloadInfo", download_info(" owner@example.com "))]);
-        assert_eq!(parse_itunes_metadata(&b), Some(im(Some(7), None, Some("owner@example.com"))));
+        let b = meta(&[
+            ("itemId", plist::Value::Integer(7.into())),
+            (
+                "com.apple.iTunesStore.downloadInfo",
+                download_info(" owner@example.com "),
+            ),
+        ]);
+        assert_eq!(
+            parse_itunes_metadata(&b),
+            Some(im(Some(7), None, Some("owner@example.com")))
+        );
         // старый формат: apple-id в корне
-        let b = meta(&[("itemId", plist::Value::Integer(7.into())), ("apple-id", s("old@example.com"))]);
-        assert_eq!(parse_itunes_metadata(&b), Some(im(Some(7), None, Some("old@example.com"))));
+        let b = meta(&[
+            ("itemId", plist::Value::Integer(7.into())),
+            ("apple-id", s("old@example.com")),
+        ]);
+        assert_eq!(
+            parse_itunes_metadata(&b),
+            Some(im(Some(7), None, Some("old@example.com")))
+        );
         // оба: новый главнее
-        let b = meta(&[("apple-id", s("old@example.com")), ("com.apple.iTunesStore.downloadInfo", download_info("new@example.com"))]);
-        assert_eq!(parse_itunes_metadata(&b).unwrap().purchaser.as_deref(), Some("new@example.com"));
+        let b = meta(&[
+            ("apple-id", s("old@example.com")),
+            (
+                "com.apple.iTunesStore.downloadInfo",
+                download_info("new@example.com"),
+            ),
+        ]);
+        assert_eq!(
+            parse_itunes_metadata(&b).unwrap().purchaser.as_deref(),
+            Some("new@example.com")
+        );
         // пустой AppleID -> берём apple-id; пустой везде -> None
-        let b = meta(&[("apple-id", s("old@example.com")), ("com.apple.iTunesStore.downloadInfo", download_info("  "))]);
-        assert_eq!(parse_itunes_metadata(&b).unwrap().purchaser.as_deref(), Some("old@example.com"));
-        let b = meta(&[("apple-id", s("")), ("com.apple.iTunesStore.downloadInfo", dict(&[("accountInfo", s("не словарь"))]))]);
+        let b = meta(&[
+            ("apple-id", s("old@example.com")),
+            ("com.apple.iTunesStore.downloadInfo", download_info("  ")),
+        ]);
+        assert_eq!(
+            parse_itunes_metadata(&b).unwrap().purchaser.as_deref(),
+            Some("old@example.com")
+        );
+        let b = meta(&[
+            ("apple-id", s("")),
+            (
+                "com.apple.iTunesStore.downloadInfo",
+                dict(&[("accountInfo", s("не словарь"))]),
+            ),
+        ]);
         assert_eq!(parse_itunes_metadata(&b).unwrap().purchaser, None);
     }
 
     fn buyer(p: Option<&str>) -> InstalledApp {
-        InstalledApp { bundle_id: "b".into(), name: "n".into(), version: String::new(), item_id: None, purchaser: p.map(str::to_string) }
+        InstalledApp {
+            bundle_id: "b".into(),
+            name: "n".into(),
+            version: String::new(),
+            item_id: None,
+            purchaser: p.map(str::to_string),
+        }
     }
 
     fn many(n: usize, p: Option<&str>) -> Vec<InstalledApp> {
@@ -605,17 +842,30 @@ mod tests {
     #[test]
     fn phone_account_majority() {
         // живой случай «Max»: 36 владельца, 5 программы
-        let apps = [many(36, Some("owner@example.com")), many(5, Some("program@example.com")), many(3, None)].concat();
+        let apps = [
+            many(36, Some("owner@example.com")),
+            many(5, Some("program@example.com")),
+            many(3, None),
+        ]
+        .concat();
         assert_eq!(phone_account(&apps).as_deref(), Some("owner@example.com"));
         // меньше трёх приложений — не решаем
         assert_eq!(phone_account(&many(2, Some("owner@example.com"))), None);
         assert_eq!(phone_account(&[]), None);
         assert_eq!(phone_account(&many(10, None)), None);
         // ничья — не решаем
-        let tie = [many(4, Some("a@example.com")), many(4, Some("b@example.com"))].concat();
+        let tie = [
+            many(4, Some("a@example.com")),
+            many(4, Some("b@example.com")),
+        ]
+        .concat();
         assert_eq!(phone_account(&tie), None);
         // перевес на одно — решаем
-        let close = [many(4, Some("a@example.com")), many(3, Some("b@example.com"))].concat();
+        let close = [
+            many(4, Some("a@example.com")),
+            many(3, Some("b@example.com")),
+        ]
+        .concat();
         assert_eq!(phone_account(&close).as_deref(), Some("a@example.com"));
     }
 
@@ -634,15 +884,26 @@ mod tests {
 
     #[test]
     fn account_match_cases() {
-        assert_eq!(account_match(Some(" Me@Example.com "), "me@example.com"), AccountMatch::Same);
-        assert_eq!(account_match(Some("me@example.com"), "ME@EXAMPLE.COM\n"), AccountMatch::Same);
+        assert_eq!(
+            account_match(Some(" Me@Example.com "), "me@example.com"),
+            AccountMatch::Same
+        );
+        assert_eq!(
+            account_match(Some("me@example.com"), "ME@EXAMPLE.COM\n"),
+            AccountMatch::Same
+        );
         assert_eq!(
             account_match(Some("owner@example.com"), "me@example.com"),
-            AccountMatch::Different { phone: "owner@example.com".into() }
+            AccountMatch::Different {
+                phone: "owner@example.com".into()
+            }
         );
         assert_eq!(account_match(None, "me@example.com"), AccountMatch::Unknown);
         // программа без адреса — сравнивать не с чем
-        assert_eq!(account_match(Some("owner@example.com"), "  "), AccountMatch::Unknown);
+        assert_eq!(
+            account_match(Some("owner@example.com"), "  "),
+            AccountMatch::Unknown
+        );
     }
 
     #[test]
@@ -659,7 +920,12 @@ mod tests {
     #[test]
     fn installed_from_browse_reads_attributes() {
         let entry = |pairs: &[(&str, plist::Value)]| {
-            plist::Value::Dictionary(pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())
+            plist::Value::Dictionary(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.clone()))
+                    .collect(),
+            )
         };
         let s = |v: &str| plist::Value::String(v.into());
         let list = vec![
@@ -672,24 +938,39 @@ mod tests {
                     "iTunesMetadata",
                     plist::Value::Data(meta(&[
                         ("itemId", plist::Value::Integer(492224193.into())),
-                        ("com.apple.iTunesStore.downloadInfo", download_info("owner@example.com")),
+                        (
+                            "com.apple.iTunesStore.downloadInfo",
+                            download_info("owner@example.com"),
+                        ),
                     ])),
                 ),
             ]),
             // корпоративное: без iTunesMetadata, имя из CFBundleName, версия из CFBundleVersion
-            entry(&[("CFBundleIdentifier", s("com.example.corp")), ("CFBundleName", s("Corp")), ("CFBundleVersion", s("7"))]),
+            entry(&[
+                ("CFBundleIdentifier", s("com.example.corp")),
+                ("CFBundleName", s("Corp")),
+                ("CFBundleVersion", s("7")),
+            ]),
             // iTunesMetadata уже словарём (не Data)
             entry(&[
                 ("CFBundleIdentifier", s("com.example.dict")),
                 (
                     "iTunesMetadata",
                     plist::Value::Dictionary(
-                        [("itemId".to_string(), plist::Value::Integer(77.into())), ("apple-id".to_string(), s("old@example.com"))].into_iter().collect(),
+                        [
+                            ("itemId".to_string(), plist::Value::Integer(77.into())),
+                            ("apple-id".to_string(), s("old@example.com")),
+                        ]
+                        .into_iter()
+                        .collect(),
                     ),
                 ),
             ]),
             // битые метаданные не прячут приложение
-            entry(&[("CFBundleIdentifier", s("com.example.bad")), ("iTunesMetadata", plist::Value::Data(b"zz".to_vec()))]),
+            entry(&[
+                ("CFBundleIdentifier", s("com.example.bad")),
+                ("iTunesMetadata", plist::Value::Data(b"zz".to_vec())),
+            ]),
             entry(&[("CFBundleDisplayName", s("без bundle id"))]),
             s("не словарь"),
         ];
@@ -703,7 +984,13 @@ mod tests {
                     item_id: Some(492224193),
                     purchaser: Some("owner@example.com".into())
                 },
-                InstalledApp { bundle_id: "com.example.corp".into(), name: "Corp".into(), version: "7".into(), item_id: None, purchaser: None },
+                InstalledApp {
+                    bundle_id: "com.example.corp".into(),
+                    name: "Corp".into(),
+                    version: "7".into(),
+                    item_id: None,
+                    purchaser: None
+                },
                 InstalledApp {
                     bundle_id: "com.example.dict".into(),
                     name: "com.example.dict".into(),
@@ -711,7 +998,13 @@ mod tests {
                     item_id: Some(77),
                     purchaser: Some("old@example.com".into())
                 },
-                InstalledApp { bundle_id: "com.example.bad".into(), name: "com.example.bad".into(), version: String::new(), item_id: None, purchaser: None },
+                InstalledApp {
+                    bundle_id: "com.example.bad".into(),
+                    name: "com.example.bad".into(),
+                    version: String::new(),
+                    item_id: None,
+                    purchaser: None
+                },
             ]
         );
     }
@@ -722,21 +1015,34 @@ mod tests {
 
     #[test]
     fn invalid_service_on_unactivated_device_says_finish_setup() {
-        assert_eq!(map_service_error(LIVE_INVALID_SERVICE, Some("Unactivated")), rej(NOT_ACTIVATED));
+        assert_eq!(
+            map_service_error(LIVE_INVALID_SERVICE, Some("Unactivated")),
+            rej(NOT_ACTIVATED)
+        );
     }
 
     #[test]
     fn invalid_service_with_unknown_activation_is_still_readable() {
         for state in [None, Some("Activated"), Some("")] {
-            assert_eq!(map_service_error(LIVE_INVALID_SERVICE, state), rej(SERVICE_UNAVAILABLE), "{state:?}");
+            assert_eq!(
+                map_service_error(LIVE_INVALID_SERVICE, state),
+                rej(SERVICE_UNAVAILABLE),
+                "{state:?}"
+            );
         }
     }
 
     #[test]
     fn other_errors_ignore_activation_state() {
         let pipe = "Socket(Os { code: 32, kind: BrokenPipe, message: \"Broken pipe\" })";
-        assert_eq!(map_service_error(pipe, Some("Unactivated")), map_install_error(pipe));
-        assert_eq!(map_service_error("DeviceLocked", None), AppError::DeviceLocked);
+        assert_eq!(
+            map_service_error(pipe, Some("Unactivated")),
+            map_install_error(pipe)
+        );
+        assert_eq!(
+            map_service_error("DeviceLocked", None),
+            AppError::DeviceLocked
+        );
     }
 
     #[test]
@@ -748,7 +1054,10 @@ mod tests {
 
     #[test]
     fn unknown_error_passes_through() {
-        assert_eq!(map_install_error("PackageInspectionFailed"), rej("PackageInspectionFailed"));
+        assert_eq!(
+            map_install_error("PackageInspectionFailed"),
+            rej("PackageInspectionFailed")
+        );
     }
 
     #[test]
@@ -766,7 +1075,13 @@ mod tests {
 
     #[test]
     fn staging_name_is_numeric() {
-        assert_eq!(staging_path(Path::new("/x/111_com.example.t111_1.2.3.ipa")), "PublicStaging/111.ipa");
-        assert_eq!(staging_path(Path::new("/x/weird ../name.ipa")), "PublicStaging/app.ipa");
+        assert_eq!(
+            staging_path(Path::new("/x/111_com.example.t111_1.2.3.ipa")),
+            "PublicStaging/111.ipa"
+        );
+        assert_eq!(
+            staging_path(Path::new("/x/weird ../name.ipa")),
+            "PublicStaging/app.ipa"
+        );
     }
 }

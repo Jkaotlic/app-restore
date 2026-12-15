@@ -20,9 +20,15 @@ static SINK: OnceLock<Sink> = OnceLock::new();
 
 /// Один раз при запуске. До неё (и в тестах) строки идут только в stderr.
 pub fn init(dir: PathBuf) {
-    let home = dirs::home_dir().map(|h| h.to_string_lossy().into_owned()).filter(|h| h.len() > 1);
+    let home = dirs::home_dir()
+        .map(|h| h.to_string_lossy().into_owned())
+        .filter(|h| h.len() > 1);
     let _ = std::fs::create_dir_all(&dir);
-    let _ = SINK.set(Sink { dir, home, lock: Mutex::new(()) });
+    let _ = SINK.set(Sink {
+        dir,
+        home,
+        lock: Mutex::new(()),
+    });
 }
 
 /// Папка журнала (для «Открыть журнал»), если журнал включён.
@@ -37,7 +43,10 @@ pub fn write(context: &str, msg: &str) {
     eprintln!("[app-restore] {line}");
     if let Some(s) = SINK.get() {
         let _g = s.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let _ = append(&s.dir.join(FILE), &format!("{secs} {line}\n"), CAP);
     }
 }
@@ -50,11 +59,24 @@ fn append(path: &Path, line: &str, cap: u64) -> std::io::Result<()> {
         old.push(".1");
         std::fs::rename(path, PathBuf::from(old))?;
     }
-    std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(line.as_bytes())
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?
+        .write_all(line.as_bytes())
 }
 
 /// Ключи, значения которых не пишутся (без учёта регистра, ищутся как часть имени ключа).
-const SECRET_KEYS: [&str; 8] = ["password", "passwd", "token", "cookie", "secret", "passphrase", "auth-code", "authcode"];
+const SECRET_KEYS: [&str; 8] = [
+    "password",
+    "passwd",
+    "token",
+    "cookie",
+    "secret",
+    "passphrase",
+    "auth-code",
+    "authcode",
+];
 
 pub fn scrub(s: &str, home: Option<&str>) -> String {
     let s = match home {
@@ -80,7 +102,9 @@ fn mask_emails(s: &str) -> String {
                 l -= 1;
             }
             let mut r = i + 1;
-            while r < chars.len() && (chars[r].is_alphanumeric() || chars[r] == '.' || chars[r] == '-') {
+            while r < chars.len()
+                && (chars[r].is_alphanumeric() || chars[r] == '.' || chars[r] == '-')
+            {
                 r += 1;
             }
             let domain: String = chars[i + 1..r].iter().collect();
@@ -126,7 +150,10 @@ fn redact_secrets(s: &str) -> String {
             // `key: x` / `key=x`; через пробел — только флаг `--key x`
             let flag = at >= 2 && &b[at - 2..at] == b"--";
             let sep = &b[sep_start..j];
-            if j >= b.len() || sep.is_empty() || !(sep.contains(&b':') || sep.contains(&b'=') || flag) {
+            if j >= b.len()
+                || sep.is_empty()
+                || !(sep.contains(&b':') || sep.contains(&b'=') || flag)
+            {
                 continue;
             }
             let (start, end) = if b[j] == b'"' {
@@ -138,7 +165,22 @@ fn redact_secrets(s: &str) -> String {
                 (start, e.min(b.len()))
             } else {
                 let mut e = j;
-                while e < b.len() && !matches!(b[e], b' ' | b',' | b';' | b'&' | b'}' | b'\n') {
+                let cookie_json = key == "cookie" && at > 0 && b[at - 1] == b'"';
+                while e < b.len() {
+                    // HTTP Cookie: скрыть всё поле до CR/LF, включая `&`, `}` и все пары.
+                    // В неquoted JSON-фрагменте структурные `,`/`}` всё же завершают значение.
+                    let end = if key == "cookie" {
+                        if cookie_json {
+                            matches!(b[e], b',' | b'}' | b'\n' | b'\r')
+                        } else {
+                            matches!(b[e], b'\n' | b'\r')
+                        }
+                    } else {
+                        matches!(b[e], b' ' | b',' | b';' | b'&' | b'}' | b'\n')
+                    };
+                    if end {
+                        break;
+                    }
                     e += 1;
                 }
                 (j, e)
@@ -169,26 +211,72 @@ mod tests {
 
     #[test]
     fn emails_are_masked_everywhere() {
-        assert_eq!(scrub("login user@example.com failed", None), "login us***@example.com failed");
-        assert_eq!(scrub("{\"email\":\"user@example.com\"}", None), "{\"email\":\"us***@example.com\"}");
-        assert_eq!(scrub("a@b and c.d@example.com.", None), "a@b and c.***@example.com.");
+        assert_eq!(
+            scrub("login user@example.com failed", None),
+            "login us***@example.com failed"
+        );
+        assert_eq!(
+            scrub("{\"email\":\"user@example.com\"}", None),
+            "{\"email\":\"us***@example.com\"}"
+        );
+        assert_eq!(
+            scrub("a@b and c.d@example.com.", None),
+            "a@b and c.***@example.com."
+        );
         assert_eq!(scrub("no address @ here", None), "no address @ here");
         assert_eq!(scrub("юзер@example.com", None), "юз***@example.com");
     }
 
     #[test]
     fn home_dir_is_hidden() {
-        assert_eq!(scrub("open /srv/profile-x/Мои приложения/x.ipa", Some("/srv/profile-x")), "open ~/Мои приложения/x.ipa");
+        assert_eq!(
+            scrub(
+                "open /srv/profile-x/Мои приложения/x.ipa",
+                Some("/srv/profile-x")
+            ),
+            "open ~/Мои приложения/x.ipa"
+        );
     }
 
     #[test]
     fn secret_values_are_redacted() {
-        let s = scrub(r#"{"passwordToken":"abc123","dsid":"1","Cookie": "k=v; x=y"}"#, None);
+        let s = scrub(
+            r#"{"passwordToken":"abc123","dsid":"1","Cookie": "k=v; x=y"}"#,
+            None,
+        );
         assert!(!s.contains("abc123") && !s.contains("k=v"), "{s}");
         assert!(s.contains(r#""dsid":"1""#), "{s}");
-        assert_eq!(scrub("--password hunter2 rest", None), "--password *** rest");
+        assert_eq!(
+            scrub("--password hunter2 rest", None),
+            "--password *** rest"
+        );
         assert_eq!(scrub("auth-code=123456&x=1", None), "auth-code=***&x=1");
-        assert_eq!(scrub("token check: network down", None), "token check: network down");
+        assert_eq!(
+            scrub("token check: network down", None),
+            "token check: network down"
+        );
+    }
+
+    #[test]
+    fn every_cookie_pair_is_redacted_in_header_and_json_forms() {
+        let cases = [
+            "Cookie: session=abc; other=def; third=ghi\nnext",
+            "Cookie: session=abc&def; other=ghi\nnext",
+            "Cookie: session=abc}def; other=ghi\nnext",
+            "Cookie: \"session=abc; other=def; third=ghi\"\nnext",
+            r#"{"Cookie":"session=abc; other=def; third=ghi","dsid":"1"}"#,
+            r#"{"Cookie":session=abc; other=def; third=ghi,"dsid":"1"}"#,
+        ];
+        for input in cases {
+            let redacted = scrub(input, None);
+            for value in ["abc", "def", "ghi"] {
+                assert!(!redacted.contains(value), "{input:?} -> {redacted:?}");
+            }
+            assert!(
+                redacted.contains("next") || redacted.contains(r#""dsid":"1""#),
+                "{redacted:?}"
+            );
+        }
     }
 
     #[test]
@@ -197,12 +285,21 @@ mod tests {
         let p = t.path().join(FILE);
         append(&p, "aaaaaaaaaa\n", 25).unwrap();
         append(&p, "bbbbbbbbbb\n", 25).unwrap();
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "aaaaaaaaaa\nbbbbbbbbbb\n");
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "aaaaaaaaaa\nbbbbbbbbbb\n"
+        );
         append(&p, "cccccccccc\n", 25).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "cccccccccc\n");
-        assert_eq!(std::fs::read_to_string(t.path().join("app.log.1")).unwrap(), "aaaaaaaaaa\nbbbbbbbbbb\n");
+        assert_eq!(
+            std::fs::read_to_string(t.path().join("app.log.1")).unwrap(),
+            "aaaaaaaaaa\nbbbbbbbbbb\n"
+        );
         append(&p, "dddddddddd\n", 25).unwrap();
         append(&p, "eeeeeeeeee\n", 25).unwrap();
-        assert_eq!(std::fs::read_to_string(t.path().join("app.log.1")).unwrap(), "cccccccccc\ndddddddddd\n");
+        assert_eq!(
+            std::fs::read_to_string(t.path().join("app.log.1")).unwrap(),
+            "cccccccccc\ndddddddddd\n"
+        );
     }
 }

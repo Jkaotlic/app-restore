@@ -1,24 +1,24 @@
 mod accounts;
 mod app_link;
-mod commands;
 mod catalog;
+mod commands;
 mod device;
 mod dropped;
 mod errors;
-mod ios_compat;
 mod history;
 mod history_store;
+mod ios_compat;
 mod ipatool;
 mod library;
 mod log;
-mod owned_cache;
 mod lookup;
+mod owned_cache;
+mod passphrase;
+mod pending_jobs;
 mod queue;
 mod releases;
 mod removed_catalog;
 mod retry;
-mod passphrase;
-mod pending_jobs;
 mod update_check;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -50,7 +50,10 @@ pub fn run() {
             if let Ok(dir) = app.path().app_log_dir() {
                 log::init(dir);
             }
-            log::write("start", &format!("v{} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS));
+            log::write(
+                "start",
+                &format!("v{} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS),
+            );
             // паника — ещё и в журнал: «программа закрылась сама» иначе следов не оставляет
             let default_hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
@@ -63,7 +66,10 @@ pub fn run() {
         })
         // файлы, перетащенные в окно: пути приходят сюда, интерфейсу доступ к ним не нужен
         .on_window_event(|window, event| {
-            if window.label() == "main" && let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+            if window.label() == "main"
+                && let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) =
+                    event
+            {
                 commands::on_drop(window.app_handle(), paths.clone());
             }
         })
@@ -138,11 +144,17 @@ const WINDOW_FRAME: f64 = 40.0;
 /// но не меньше минимума из `tauri.conf.json`, и поставить по центру — иначе панель действий уходит за край.
 fn fit_main_window(app: &tauri::App) {
     use tauri::Manager;
-    let Some(w) = app.get_webview_window("main") else { return };
-    let Ok(Some(m)) = w.current_monitor() else { return };
+    let Some(w) = app.get_webview_window("main") else {
+        return;
+    };
+    let Ok(Some(m)) = w.current_monitor() else {
+        return;
+    };
     let cfg = app.config().app.windows.first();
     let want = cfg.map_or((1200.0, 780.0), |c| (c.width, c.height));
-    let min = cfg.map_or((960.0, 620.0), |c| (c.min_width.unwrap_or(960.0), c.min_height.unwrap_or(620.0)));
+    let min = cfg.map_or((960.0, 620.0), |c| {
+        (c.min_width.unwrap_or(960.0), c.min_height.unwrap_or(620.0))
+    });
     let s = m.scale_factor();
     let a = m.work_area().size;
     let area = (a.width as f64 / s, a.height as f64 / s - WINDOW_FRAME);

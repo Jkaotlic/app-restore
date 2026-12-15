@@ -2,8 +2,8 @@
 //! страница окна `history`. Страница чужая, поэтому каждое поле — недоверенные данные: номер —
 //! только цифры (6–12), имя — без управляющих символов и не длиннее 200, всего не больше 5000
 //! записей, берутся только приложения iPhone (`IOSApp`). Токены и cookie сайта сюда не приходят.
-use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::Deserialize;
+use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use std::collections::HashSet;
 use std::fmt;
 use std::time::Duration;
@@ -22,7 +22,7 @@ pub const MAX_BATCH: usize = 500;
 /// Поле записи (номер, имя, тип) длиннее — отказ при разборе, до копирования.
 pub const MAX_FIELD_BYTES: usize = 1024;
 
-/// Запись от страницы: `{adamId, name, type, date}`; `date` не нужна и не читается.
+/// Запись от страницы: `{adamId, name, type, date}`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PageItem {
     #[serde(rename = "adamId", deserialize_with = "short")]
@@ -31,24 +31,27 @@ pub struct PageItem {
     pub name: Option<String>,
     #[serde(rename = "type", default, deserialize_with = "short_opt")]
     pub kind: Option<String>,
+    #[serde(default, deserialize_with = "short_opt")]
+    pub date: Option<String>,
 }
 
 /// Строка не длиннее `MAX_FIELD_BYTES`: длина проверяется до копирования.
-struct Short(String);
+#[derive(Debug, Clone)]
+pub struct ShortText(pub String);
 
-impl<'de> Deserialize<'de> for Short {
+impl<'de> Deserialize<'de> for ShortText {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
         impl Visitor<'_> for V {
-            type Value = Short;
+            type Value = ShortText;
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 write!(f, "a string of at most {MAX_FIELD_BYTES} bytes")
             }
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Short, E> {
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<ShortText, E> {
                 if v.len() > MAX_FIELD_BYTES {
                     return Err(E::invalid_length(v.len(), &self));
                 }
-                Ok(Short(v.to_owned()))
+                Ok(ShortText(v.to_owned()))
             }
         }
         d.deserialize_str(V)
@@ -56,11 +59,20 @@ impl<'de> Deserialize<'de> for Short {
 }
 
 fn short<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-    Short::deserialize(d).map(|s| s.0)
+    ShortText::deserialize(d).map(|s| s.0)
 }
 
 fn short_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    Ok(Option::<Short>::deserialize(d)?.map(|s| s.0))
+    Ok(Option::<ShortText>::deserialize(d)?.map(|s| s.0))
+}
+
+/// Безопасный код диагностики (только строчные латинские буквы, цифры и `_`, 1–32 символа).
+pub fn sanitize_detail(s: &str) -> Option<String> {
+    (!s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+    .then(|| s.to_owned())
 }
 
 /// Пачка `items` команды `plugin:history|items`: больше `MAX_BATCH` записей — отказ на `MAX_BATCH + 1`-й.
@@ -91,8 +103,11 @@ impl<'de> Deserialize<'de> for PageBatch {
 }
 
 /// Куда может ходить окно истории и что может открыть: только https на apple.com и его поддоменах.
-pub fn allowed_url(url: &tauri::Url) -> bool {
-    url.scheme() == "https" && url.host_str().is_some_and(|h| h == "apple.com" || h.ends_with(".apple.com"))
+fn allowed_url(url: &tauri::Url) -> bool {
+    url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|h| h == "apple.com" || h.ends_with(".apple.com"))
 }
 
 /// Переходы окна (WebKit спрашивает и про рамки страницы): `allowed_url` и пустые рамки
@@ -106,6 +121,34 @@ pub struct Found {
     pub id: i64,
     /// `None` — страница не дала годного имени: строка будет «Приложение {id}».
     pub name: Option<String>,
+    /// Дата покупки вида `YYYY-MM-DD` (из `pliDate`).
+    pub date: Option<String>,
+}
+
+/// Дата покупки в формате `YYYY-MM-DD`: берём первые 10 ASCII-символов (`"2024-04-14..."`),
+/// проверяем календарные границы. Невалидная строка — `None`.
+pub fn clean_date(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.len() < 10 {
+        return None;
+    }
+    let day_part = trimmed.get(..10)?;
+    let b = day_part.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    if !b
+        .iter()
+        .enumerate()
+        .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+    {
+        return None;
+    }
+    let year: u16 = day_part[0..4].parse().ok()?;
+    let month: u8 = day_part[5..7].parse().ok()?;
+    let day: u8 = day_part[8..10].parse().ok()?;
+    ((2007..=2100).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day))
+        .then(|| day_part.to_string())
 }
 
 /// Номер приложения: только 6–12 цифр ASCII.
@@ -119,8 +162,19 @@ pub fn valid_id(s: &str) -> Option<i64> {
 /// Без управляющих и bidi-символов, пробелы схлопнуты, не длиннее `MAX_NAME` символов.
 pub fn clean_name(s: &str) -> Option<String> {
     let bidi = |c: char| matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
-    let kept: String = s.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).filter(|c| !c.is_control() && !bidi(*c)).collect();
-    let name: String = kept.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ").chars().take(MAX_NAME).collect();
+    let kept: String = s
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| !c.is_control() && !bidi(*c))
+        .collect();
+    let name: String = kept
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_NAME)
+        .collect();
     let name = name.trim_end().to_string();
     (!name.is_empty()).then_some(name)
 }
@@ -149,9 +203,15 @@ impl Collected {
             if it.kind.as_deref() != Some("IOSApp") {
                 continue;
             }
-            let Some(id) = valid_id(&it.adam_id) else { continue };
+            let Some(id) = valid_id(&it.adam_id) else {
+                continue;
+            };
             if self.seen.insert(id) {
-                self.items.push(Found { id, name: it.name.as_deref().and_then(clean_name) });
+                self.items.push(Found {
+                    id,
+                    name: it.name.as_deref().and_then(clean_name),
+                    date: it.date.as_deref().and_then(clean_date),
+                });
             }
         }
         self.items.len() - before
@@ -169,7 +229,11 @@ impl Collected {
 
 /// Только то, чего ещё нет на «Выборе» (покупки, каталог, телефон, App Store).
 pub fn fresh(found: &[Found], known: &HashSet<i64>) -> Vec<Found> {
-    found.iter().filter(|f| !known.contains(&f.id)).cloned().collect()
+    found
+        .iter()
+        .filter(|f| !known.contains(&f.id))
+        .cloned()
+        .collect()
 }
 
 /// Чем закончился заход, кроме успеха.
@@ -221,19 +285,36 @@ mod tests {
     use super::*;
 
     fn item(id: &str, name: &str, kind: &str) -> PageItem {
-        PageItem { adam_id: id.into(), name: Some(name.into()), kind: Some(kind.into()) }
+        PageItem {
+            adam_id: id.into(),
+            name: Some(name.into()),
+            kind: Some(kind.into()),
+            date: None,
+        }
     }
 
     /// Что отправил бы скрипт страницы по синтетической фикстуре, если бы не фильтровал типы.
     fn fixture_items() -> Vec<PageItem> {
-        let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/rap/purchase-search.json")).unwrap();
+        let raw = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/rap/purchase-search.json"
+        ))
+        .unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         v["purchases"]
             .as_array()
             .unwrap()
             .iter()
             .flat_map(|p| p["plis"].as_array().unwrap().iter())
-            .map(|pli| item(pli["adamId"].as_str().unwrap(), pli["localizedContent"]["nameForDisplay"].as_str().unwrap_or(""), pli["lineItemType"].as_str().unwrap()))
+            .map(|pli| {
+                item(
+                    pli["adamId"].as_str().unwrap(),
+                    pli["localizedContent"]["nameForDisplay"]
+                        .as_str()
+                        .unwrap_or(""),
+                    pli["lineItemType"].as_str().unwrap(),
+                )
+            })
             .collect()
     }
 
@@ -241,12 +322,22 @@ mod tests {
     fn fixture_keeps_only_iphone_apps() {
         let mut c = Collected::default();
         assert_eq!(c.add(fixture_items()), 1);
-        assert_eq!(c.items, vec![Found { id: 6000000001, name: Some("Пример: музыка".into()) }]);
+        assert_eq!(
+            c.items,
+            vec![Found {
+                id: 6000000001,
+                name: Some("Пример: музыка".into()),
+                date: None,
+            }]
+        );
     }
 
     #[test]
     fn page_items_deserialize_from_script_shape() {
-        let v: Vec<PageItem> = serde_json::from_str(r#"[{"adamId":"6000000001","name":"A","type":"IOSApp","date":"2026-01-01T00:00:00Z"}]"#).unwrap();
+        let v: Vec<PageItem> = serde_json::from_str(
+            r#"[{"adamId":"6000000001","name":"A","type":"IOSApp","date":"2026-01-01T00:00:00Z"}]"#,
+        )
+        .unwrap();
         assert_eq!(v[0].adam_id, "6000000001");
         assert_eq!(v[0].kind.as_deref(), Some("IOSApp"));
     }
@@ -266,7 +357,10 @@ mod tests {
 
     #[test]
     fn names_are_sanitized_and_capped() {
-        assert_eq!(clean_name("  Сбер\u{0}Онлайн\n Банк\t"), Some("СберОнлайн Банк".into()));
+        assert_eq!(
+            clean_name("  Сбер\u{0}Онлайн\n Банк\t"),
+            Some("СберОнлайн Банк".into())
+        );
         assert_eq!(clean_name("\u{202E}evil"), Some("evil".into()));
         assert_eq!(clean_name(" \u{7} "), None);
         let long = "я".repeat(300);
@@ -276,17 +370,45 @@ mod tests {
     #[test]
     fn dedups_and_ignores_other_types_and_bad_ids() {
         let mut c = Collected::default();
-        let n = c.add(vec![item("1234567", "A", "IOSApp"), item("1234567", "A2", "IOSApp"), item("7654321", "Mac", "MacApp"), item("12", "x", "IOSApp"), item("2345678", "", "IOSApp")]);
+        let n = c.add(vec![
+            item("1234567", "A", "IOSApp"),
+            item("1234567", "A2", "IOSApp"),
+            item("7654321", "Mac", "MacApp"),
+            item("12", "x", "IOSApp"),
+            item("2345678", "", "IOSApp"),
+        ]);
         assert_eq!(n, 2);
         assert_eq!(c.add(vec![item("1234567", "A", "IOSApp")]), 0);
-        assert_eq!(c.items, vec![Found { id: 1234567, name: Some("A".into()) }, Found { id: 2345678, name: None }]);
+        assert_eq!(
+            c.items,
+            vec![
+                Found {
+                    id: 1234567,
+                    name: Some("A".into()),
+                    date: None,
+                },
+                Found {
+                    id: 2345678,
+                    name: None,
+                    date: None,
+                }
+            ]
+        );
     }
 
     #[test]
     fn caps_total_and_oversized_batches() {
         let mut c = Collected::default();
-        let batch = |from: i64, n: i64| (from..from + n).map(|i| item(&i.to_string(), "x", "IOSApp")).collect::<Vec<_>>();
-        assert_eq!(c.add(batch(1_000_000, MAX_ITEMS as i64 + 1)), 0, "oversized batch is dropped whole");
+        let batch = |from: i64, n: i64| {
+            (from..from + n)
+                .map(|i| item(&i.to_string(), "x", "IOSApp"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            c.add(batch(1_000_000, MAX_ITEMS as i64 + 1)),
+            0,
+            "oversized batch is dropped whole"
+        );
         assert_eq!(c.add(batch(1_000_000, 4000)), 4000);
         assert_eq!(c.add(batch(2_000_000, 4000)), 1000);
         assert!(c.full());
@@ -351,15 +473,42 @@ mod tests {
         let id = "1".repeat(MAX_FIELD_BYTES + 1);
         let bad = format!(r#"[{{"adamId":"{id}","name":"A","type":"IOSApp"}}]"#);
         assert!(serde_json::from_str::<PageBatch>(&bad).is_err());
-        let ok = format!(r#"[{{"adamId":"6000000001","name":"{}","type":"IOSApp"}}]"#, "a".repeat(MAX_FIELD_BYTES));
-        assert_eq!(serde_json::from_str::<PageBatch>(&ok).unwrap().0[0].name.as_deref().map(str::len), Some(MAX_FIELD_BYTES));
+        let ok = format!(
+            r#"[{{"adamId":"6000000001","name":"{}","type":"IOSApp"}}]"#,
+            "a".repeat(MAX_FIELD_BYTES)
+        );
+        assert_eq!(
+            serde_json::from_str::<PageBatch>(&ok).unwrap().0[0]
+                .name
+                .as_deref()
+                .map(str::len),
+            Some(MAX_FIELD_BYTES)
+        );
     }
 
     #[test]
     fn fresh_drops_known() {
-        let found = vec![Found { id: 1234567, name: None }, Found { id: 2345678, name: None }];
+        let found = vec![
+            Found {
+                id: 1234567,
+                name: None,
+                date: None,
+            },
+            Found {
+                id: 2345678,
+                name: None,
+                date: None,
+            },
+        ];
         let known: HashSet<i64> = [1234567].into();
-        assert_eq!(fresh(&found, &known), vec![Found { id: 2345678, name: None }]);
+        assert_eq!(
+            fresh(&found, &known),
+            vec![Found {
+                id: 2345678,
+                name: None,
+                date: None,
+            }]
+        );
     }
 
     #[test]
@@ -378,5 +527,47 @@ mod tests {
         assert_eq!(timed_out(LOGIN_TIMEOUT, None), Some(Problem::LoginTimeout));
         assert_eq!(timed_out(m(3600), Some(m(10))), None);
         assert_eq!(timed_out(m(3600), Some(STALL_TIMEOUT)), Some(Problem::Http));
+    }
+
+    #[test]
+    fn sanitize_detail_allowlists_short_codes_only() {
+        assert_eq!(sanitize_detail("http_403"), Some("http_403".into()));
+        assert_eq!(sanitize_detail("network"), Some("network".into()));
+        assert_eq!(sanitize_detail(""), None);
+        assert_eq!(sanitize_detail("HTTP 403"), None);
+        assert_eq!(sanitize_detail("bad\nline"), None);
+        assert_eq!(sanitize_detail(&"a".repeat(33)), None);
+        let max_ok = "a".repeat(32);
+        assert_eq!(sanitize_detail(&max_ok), Some(max_ok));
+    }
+
+    #[test]
+    fn short_string_deserializer_rejects_over_limit() {
+        let ok = format!(r#""{}""#, "a".repeat(MAX_FIELD_BYTES));
+        assert!(serde_json::from_str::<ShortText>(&ok).is_ok());
+        let too_long = format!(r#""{}""#, "a".repeat(MAX_FIELD_BYTES + 1));
+        assert!(serde_json::from_str::<ShortText>(&too_long).is_err());
+    }
+
+    #[test]
+    fn clean_date_validates_iso_and_rejects_garbage() {
+        assert_eq!(
+            clean_date(" 2024-04-14T10:20:30Z "),
+            Some("2024-04-14".into())
+        );
+        assert_eq!(clean_date("2022-12-01"), Some("2022-12-01".into()));
+        assert_eq!(clean_date("2024-13-01"), None);
+        assert_eq!(clean_date("2024-00-10"), None);
+        assert_eq!(clean_date("2006-01-01"), None);
+        assert_eq!(clean_date("not-a-date-at-all"), None);
+        assert_eq!(clean_date("2024-04-1"), None);
+        let mut c = Collected::default();
+        c.add(vec![PageItem {
+            adam_id: "1234567".into(),
+            name: Some("Bank".into()),
+            kind: Some("IOSApp".into()),
+            date: Some("2024-05-06T12:00:00Z".into()),
+        }]);
+        assert_eq!(c.items[0].date.as_deref(), Some("2024-05-06"));
     }
 }

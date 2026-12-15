@@ -29,10 +29,15 @@ import argparse
 import email.utils
 import http.client
 import html
+import ipaddress
 import json
 import os
 import re
+import socket
+import ssl
+import stat
 import sys
+import tempfile
 import time
 import datetime
 import urllib.error
@@ -48,12 +53,13 @@ RETRY_DELAYS = (2, 5, 10)
 DEFAULT_CATALOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "catalog", "ru-removed.json")
 
 
-def _fetch(url, sleep, timeout, limit=None):
+def _fetch(url, sleep, timeout, limit=None, opener=None):
     """GET -> bytes. Повторы на 429/5xx и сбоях сети; остальные ошибки пробрасываются."""
+    open_url = opener or urllib.request.urlopen
     for attempt in range(len(RETRY_DELAYS) + 1):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with open_url(req, timeout=timeout) as resp:
                 return resp.read(limit) if limit else resp.read()
         except http.client.IncompleteRead as e:
             return e.partial  # сервер оборвал ленту: берём, что пришло (разбор терпит обрыв)
@@ -73,8 +79,97 @@ def fetch_json(url, sleep=time.sleep, timeout=20):
 
 
 def fetch_text(url, sleep=time.sleep, timeout=20):
-    """GET -> str (лента или статья); не больше 3 МБ."""
+    """GET -> str (лента); не больше 3 МБ."""
     return _fetch(url, sleep, timeout, limit=3_000_000).decode("utf-8", errors="replace")
+
+
+def _https_hostname(url):
+    """Проверить формулу назначения до DNS: HTTPS, хост и только порт по умолчанию/443."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError as ex:
+        raise ValueError("некорректный URL статьи") from ex
+    if parsed.scheme.lower() != "https" or not parsed.hostname or port not in (None, 443):
+        raise ValueError("статья разрешена только по HTTPS на порту 443")
+    return parsed.hostname
+
+
+def _validate_public_answers(answers):
+    """Все ответы должны быть публичными до создания первого сокета."""
+    if not answers:
+        raise ValueError("DNS не вернул адрес статьи")
+    for answer in answers:
+        try:
+            address = answer[4][0].split("%", 1)[0]
+            ip = ipaddress.ip_address(address)
+        except (IndexError, TypeError, ValueError) as ex:
+            raise ValueError("DNS вернул некорректный адрес статьи") from ex
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        if (not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_multicast or ip.is_unspecified or ip.is_reserved):
+            raise ValueError("адрес статьи не является публичным")
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """TCP идёт только на проверенный numeric IP; Host/SNI/сертификат — исходный hostname."""
+    def __init__(self, host, resolver, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, context=None):
+        super().__init__(host, timeout=timeout, context=context)
+        self.resolver = resolver
+
+    def connect(self):
+        answers = list(self.resolver(self.host, self.port, type=socket.SOCK_STREAM))
+        _validate_public_answers(answers)
+        last_error = None
+        for family, _socktype, proto, _canonname, sockaddr in answers:
+            sock = None
+            try:
+                sock = socket.socket(family, socket.SOCK_STREAM, proto)
+                if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                    sock.settimeout(self.timeout)
+                if self.source_address:
+                    sock.bind(self.source_address)
+                sock.connect(sockaddr)
+                self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+                return
+            except OSError as ex:
+                last_error = ex
+                if sock is not None:
+                    sock.close()
+        raise last_error or OSError("не удалось подключиться к проверенным адресам статьи")
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, resolver):
+        super().__init__()
+        self.resolver = resolver
+
+    def https_open(self, req):
+        def connection(host, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, context=None):
+            return _PinnedHTTPSConnection(host, self.resolver, timeout=timeout, context=context)
+
+        return self.do_open(connection, req, context=self._context)
+
+
+class _PublicHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, validate):
+        self.validate = validate
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self.validate(newurl)  # формат до redirect; DNS/IP проверит pinned connection
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch_article(url, sleep=time.sleep, timeout=20, resolver=None):
+    """Статья из внешней ленты: pinned public HTTPS для initial, redirect и каждого retry."""
+    resolver = resolver or socket.getaddrinfo
+    _https_hostname(url)
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),  # никакого непроверенного proxy/hostname подключения
+        _PinnedHTTPSHandler(resolver),
+        _PublicHTTPSRedirectHandler(_https_hostname),
+    ).open
+    return _fetch(url, sleep, timeout, limit=3_000_000, opener=opener).decode("utf-8", errors="replace")
 
 
 def dumps(catalog):
@@ -86,6 +181,32 @@ def dumps(catalog):
     return "[\n" + ",\n".join(items) + "\n]\n"
 
 
+def atomic_write(path, text):
+    """Атомарно записать, сохранив mode; новый файл получает обычные 0666 & ~umask."""
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+    except FileNotFoundError:
+        mask = os.umask(0)
+        os.umask(mask)
+        mode = 0o666 & ~mask
+    directory = os.path.dirname(os.path.abspath(path))
+    prefix = "." + os.path.basename(path) + "."
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=prefix, suffix=".tmp", text=True)
+    try:
+        os.chmod(tmp, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
 class Result:
     def __init__(self, catalog, report, candidates, unconfirmed, changed):
         self.catalog = catalog
@@ -93,6 +214,9 @@ class Result:
         self.candidates = candidates  # тот же продавец, другой trackId
         self.unconfirmed = unconfirmed  # продавец неизвестен или иной, совпало имя
         self.changed = changed
+
+
+AMBIGUOUS_BRAND_TERMS = frozenset({"max", "one"})
 
 
 def _norm(s):
@@ -103,7 +227,17 @@ def _name_matches(track_name, terms):
     t = _norm(track_name)
     if len(t) < 3:
         return False
-    return any(_norm(x) and (_norm(x) in t or t in _norm(x)) for x in terms)
+    for x in terms:
+        nx = _norm(x)
+        if not nx:
+            continue
+        if nx in AMBIGUOUS_BRAND_TERMS:
+            if t == nx:
+                return True
+            continue
+        if nx in t or t in nx:
+            return True
+    return False
 
 
 def check_catalog(catalog, http_get, sleep=time.sleep, ignored=()):
@@ -303,15 +437,17 @@ def _brand_patterns(catalog):
     pats = {}
     for e in catalog:
         for t in dict.fromkeys([e["name"], *e.get("aliases", [])]):
-            if len(_norm(t)) >= 3 and _norm(t) not in pats:
-                pats[_norm(t)] = (t, re.compile(r"(?<!\w)" + re.escape(_norm(t)) + r"(?!\w)"))
+            nt = _norm(t)
+            if len(nt) >= 3 and nt not in AMBIGUOUS_BRAND_TERMS and nt not in pats:
+                pats[nt] = (t, re.compile(r"(?<!\w)" + re.escape(nt) + r"(?!\w)"))
     return pats
 
 
 def find_news_candidates(catalog, sources, http_get, text_get, sleep=time.sleep, ignored=(), now=None,
-                         days=NEWS_DAYS, max_articles=MAX_ARTICLES):
-    """Кандидаты в замаскированные выпуски; каталог не меняется. `text_get(url) -> str` — лента/статья."""
+                         days=NEWS_DAYS, max_articles=MAX_ARTICLES, article_get=None):
+    """Кандидаты в замаскированные выпуски; каталог не меняется. `text_get` — лента, `article_get` — статья."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
+    article_get = article_get or text_get
     known = {e["track_id"] for e in catalog} | set(ignored)
     cands, errors = {}, []
     counters = {"all": 0, "api": 0, "articles": 0, "fetched": 0}
@@ -359,11 +495,11 @@ def find_news_candidates(catalog, sources, http_get, text_get, sleep=time.sleep,
                 continue
             seen_articles.add(it["link"])
             ids = apple_ids(it["raw"])
-            if counters["articles"] < max_articles and it["link"].lower().startswith(("http://", "https://")):
+            if counters["articles"] < max_articles and it["link"].lower().startswith("https://"):
                 counters["articles"] += 1
                 try:
                     pause()
-                    ids = list(dict.fromkeys([*ids, *apple_ids(text_get(it["link"]))]))
+                    ids = list(dict.fromkeys([*ids, *apple_ids(article_get(it["link"]))]))
                 except Exception as ex:
                     errors.append(f"- {src.get('name', src['url'])}: статья {it['link']}: {type(ex).__name__}: {ex}")
             for tid in ids:
@@ -467,7 +603,7 @@ def load_ignored(path):
         return set()
 
 
-def main(argv=None, http_get=None, sleep=time.sleep, out=sys.stdout, text_get=None):
+def main(argv=None, http_get=None, sleep=time.sleep, out=sys.stdout, text_get=None, article_get=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="только отчёт (по умолчанию)")
@@ -483,19 +619,24 @@ def main(argv=None, http_get=None, sleep=time.sleep, out=sys.stdout, text_get=No
     cat_dir = os.path.dirname(os.path.abspath(args.catalog))
     ignored = load_ignored(os.path.join(cat_dir, "ignored-candidates.json"))
     http_get = http_get or (lambda u: fetch_json(u, sleep=sleep))
-    text_get = text_get or (lambda u: fetch_text(u, sleep=sleep))
+    if text_get is None:
+        text_get = lambda u: fetch_text(u, sleep=sleep)
+        article_get = article_get or (lambda u: fetch_article(u, sleep=sleep))
+    else:
+        # Тесты передают общий fake; реальный путь без text_get всегда использует fetch_article.
+        article_get = article_get or text_get
     res = None
     if not args.only_news:
         res = check_catalog(catalog, http_get, sleep=sleep, ignored=ignored)
         out.write(res.report)
     sources = load_json_list(args.news_sources or os.path.join(cat_dir, "news-sources.json"))
-    news = find_news_candidates(catalog, sources, http_get, text_get, sleep=sleep, ignored=ignored)
+    news = find_news_candidates(catalog, sources, http_get, text_get, sleep=sleep, ignored=ignored,
+                                article_get=article_get)
     if news.report:
         out.write(("\n" if res else "# Замаскированные выпуски\n\n") + news.report)
     # кандидаты в файл не попадают: пишется только res.catalog (статусы и продавцы)
     if res and args.write and res.changed:
-        with open(args.catalog, "w", encoding="utf-8") as f:
-            f.write(dumps(res.catalog))
+        atomic_write(args.catalog, dumps(res.catalog))
     return 0
 
 

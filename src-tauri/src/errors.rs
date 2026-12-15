@@ -1,4 +1,3 @@
-
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -153,36 +152,97 @@ mod tests {
             AppError::AppleChangedLogin.user_text(),
             "Apple изменил вход, ждём обновления. Скачанные ранее копии ставятся как обычно."
         );
-        assert_eq!(AppError::DeviceNotFound { drivers_missing: false }.user_text(), "Подключите iPhone кабелем");
         assert_eq!(
-            AppError::DeviceNotFound { drivers_missing: true }.user_text(),
+            AppError::DeviceNotFound {
+                drivers_missing: false
+            }
+            .user_text(),
+            "Подключите iPhone кабелем"
+        );
+        assert_eq!(
+            AppError::DeviceNotFound {
+                drivers_missing: true
+            }
+            .user_text(),
             "Не вижу iPhone. Установите «Apple Devices» из Microsoft Store и подключите телефон снова"
         );
-        assert_eq!(AppError::DeviceNotTrusted.user_text(), "На iPhone появился вопрос — нажмите «Доверять»");
-        assert_eq!(AppError::NotPurchased.user_text(), "Не скачивалось с этого Apple ID");
+        assert_eq!(
+            AppError::DeviceNotTrusted.user_text(),
+            "На iPhone появился вопрос — нажмите «Доверять»"
+        );
+        assert_eq!(
+            AppError::NotPurchased.user_text(),
+            "Не скачивалось с этого Apple ID"
+        );
         assert_eq!(
             AppError::NoDiskSpace { need_mb: 512 }.user_text(),
             "Не хватает места на компьютере: нужно ещё 512 МБ."
         );
-        assert_eq!(AppError::DeviceRejected { reason: "r".into() }.user_text(), "r");
-        assert_eq!(AppError::Unknown { detail: "{\"x\":1}".into() }.user_text(), "Что-то пошло не так. Попробуйте ещё раз.");
-        assert_eq!(AppError::NotLoggedIn.user_text(), "Вы не вошли в Apple ID. Войдите снова.");
-        assert_eq!(AppError::AuthCodeRequired.user_text(), "Apple прислал код на ваши устройства. Введите его, чтобы продолжить.");
-        assert_eq!(AppError::AccountDisabled.user_text(), "Apple заблокировал вход в этот Apple ID. Проверьте его на appleid.apple.com");
+        assert_eq!(
+            AppError::DeviceRejected { reason: "r".into() }.user_text(),
+            "r"
+        );
+        assert_eq!(
+            AppError::Unknown {
+                detail: "{\"x\":1}".into()
+            }
+            .user_text(),
+            "Что-то пошло не так. Попробуйте ещё раз."
+        );
+        assert_eq!(
+            AppError::NotLoggedIn.user_text(),
+            "Вы не вошли в Apple ID. Войдите снова."
+        );
+        assert_eq!(
+            AppError::AuthCodeRequired.user_text(),
+            "Apple прислал код на ваши устройства. Введите его, чтобы продолжить."
+        );
+        assert_eq!(
+            AppError::AccountDisabled.user_text(),
+            "Apple заблокировал вход в этот Apple ID. Проверьте его на appleid.apple.com"
+        );
         // Только при первом подключении: доверенный заблокированный телефон ставит и так (проверено 26.10).
-        assert_eq!(AppError::DeviceLocked.user_text(), "Разблокируйте iPhone и нажмите «Доверять»");
-        assert_eq!(AppError::BadAccountFolder.user_text(), "Не получилось создать папку для этого Apple ID");
-        assert_eq!(AppError::NotIpa.user_text(), "Это не файл приложения iPhone (.ipa)");
-        assert_eq!(AppError::SaveSessionFailed.user_text(), "Не получилось сохранить вход текущего Apple ID");
-        assert_eq!(AppError::DownloadsRunning.user_text(), "Дождитесь окончания скачивания");
-        assert!(!AppError::Busy.user_text().contains("скачивает"), "Busy бывает и без скачивания");
-        assert!(AppError::KeychainWaiting.user_text().contains("Разрешать всегда"));
-        assert_eq!(AppError::AppGone.user_text(), "Apple больше не отдаёт это приложение для скачивания");
+        assert_eq!(
+            AppError::DeviceLocked.user_text(),
+            "Разблокируйте iPhone и нажмите «Доверять»"
+        );
+        assert_eq!(
+            AppError::BadAccountFolder.user_text(),
+            "Не получилось создать папку для этого Apple ID"
+        );
+        assert_eq!(
+            AppError::NotIpa.user_text(),
+            "Это не файл приложения iPhone (.ipa)"
+        );
+        assert_eq!(
+            AppError::SaveSessionFailed.user_text(),
+            "Не получилось сохранить вход текущего Apple ID"
+        );
+        assert_eq!(
+            AppError::DownloadsRunning.user_text(),
+            "Дождитесь окончания скачивания"
+        );
+        assert!(
+            !AppError::Busy.user_text().contains("скачивает"),
+            "Busy бывает и без скачивания"
+        );
+        assert!(
+            AppError::KeychainWaiting
+                .user_text()
+                .contains("Разрешать всегда")
+        );
+        assert_eq!(
+            AppError::AppGone.user_text(),
+            "Apple больше не отдаёт это приложение для скачивания"
+        );
         assert_eq!(
             AppError::DownloadStalled.user_text(),
             "Скачивание остановилось: пропала сеть или компьютер засыпал. Нажмите «Повторить» — скачаем заново."
         );
-        assert_eq!(AppError::BadLink.user_text(), "Это не ссылка на приложение. Нужна ссылка вида apps.apple.com/…/id123456789");
+        assert_eq!(
+            AppError::BadLink.user_text(),
+            "Это не ссылка на приложение. Нужна ссылка вида apps.apple.com/…/id123456789"
+        );
     }
 
     #[test]
@@ -191,6 +251,11 @@ mod tests {
         assert!(!AppError::WrongCredentials.retryable());
         assert!(!AppError::DeviceLocked.retryable());
         assert!(!AppError::AppGone.retryable());
-        assert!(!AppError::Unknown { detail: String::new() }.retryable());
+        assert!(
+            !AppError::Unknown {
+                detail: String::new()
+            }
+            .retryable()
+        );
     }
 }

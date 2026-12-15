@@ -8,9 +8,9 @@
 //! значит, и в снимке тоже. Содержимое записи и cookies не логируется и не уходит в интерфейс.
 //!
 //! Credential Manager на Windows держит не больше 2560 байт на запись, поэтому снимок режется на
-//! куски (`CHUNK_WINDOWS`): запись `<apple id>` хранит поколение и число кусков (`v2:<g>:<N>`),
-//! `<apple id>#<g>.1…N` — сами куски. Новый снимок пишется новым поколением, старый убирается
-//! только после заголовка: оборванная запись не портит прежний снимок.
+//! куски (`CHUNK_WINDOWS`): запись `<apple id>` хранит v3 manifest с active/pending_delete
+//! поколениями, `<apple id>#<g>.1…N` — сами куски. Новый снимок сначала целиком пишется новым
+//! поколением, старое удаляется после commit; tombstone сохраняет неудалённые поколения для повтора.
 //! На Mac кусок один.
 use crate::errors::AppError;
 use crate::ipatool::session::{Account, Session};
@@ -43,7 +43,9 @@ pub struct KeyringStore {
 
 impl KeyringStore {
     pub fn new(service: &str) -> Self {
-        Self { service: service.to_string() }
+        Self {
+            service: service.to_string(),
+        }
     }
     fn entry(&self, user: &str) -> Result<keyring::Entry, String> {
         keyring::Entry::new(&self.service, user).map_err(|e| format!("keyring: {e}"))
@@ -59,7 +61,9 @@ impl SecretStore for KeyringStore {
         }
     }
     fn set(&self, user: &str, data: &[u8]) -> Result<(), String> {
-        self.entry(user)?.set_secret(data).map_err(|e| format!("keyring: {e}"))
+        self.entry(user)?
+            .set_secret(data)
+            .map_err(|e| format!("keyring: {e}"))
     }
     fn delete(&self, user: &str) -> Result<(), String> {
         match self.entry(user)?.delete_credential() {
@@ -110,6 +114,30 @@ fn remove_opt(p: &Path) -> Result<(), String> {
     }
 }
 
+/// Обработка одного строго именованного backup. Результат metadata инжектируется в тесте:
+/// ошибка сохраняется как первая, но не прерывает очистку остальных directory entries.
+fn remove_broken_cookie_entry(
+    p: &Path,
+    file_type: Result<bool, String>,
+    result: &mut Result<(), String>,
+) {
+    match file_type {
+        Ok(true) => {
+            if let Err(e) = remove_opt(p)
+                && result.is_ok()
+            {
+                *result = Err(e);
+            }
+        }
+        Ok(false) => {}
+        Err(e) => {
+            if result.is_ok() {
+                *result = Err(e);
+            }
+        }
+    }
+}
+
 impl IpatoolAuth for RealAuth {
     #[cfg(target_os = "macos")]
     fn read_account(&self) -> Result<Option<Vec<u8>>, String> {
@@ -130,7 +158,7 @@ impl IpatoolAuth for RealAuth {
     }
     #[cfg(not(target_os = "macos"))]
     fn write_account(&self, data: &[u8]) -> Result<(), String> {
-        write_atomic(&self.state_dir.join(IPATOOL_KEY), data)
+        write_secret_atomic(&self.state_dir.join(IPATOOL_KEY), data)
     }
     #[cfg(not(target_os = "macos"))]
     fn delete_account(&self) -> Result<(), String> {
@@ -140,10 +168,47 @@ impl IpatoolAuth for RealAuth {
         read_opt(&self.cookies())
     }
     fn write_cookies(&self, data: &[u8]) -> Result<(), String> {
-        write_atomic(&self.cookies(), data)
+        write_secret_atomic(&self.cookies(), data)
     }
     fn delete_cookies(&self) -> Result<(), String> {
-        remove_opt(&self.cookies())
+        let mut result = remove_opt(&self.cookies());
+        let entries = match std::fs::read_dir(&self.state_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return result,
+            Err(e) => {
+                if result.is_ok() {
+                    result = Err(format!("read cookie directory: {e}"));
+                }
+                return result;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    if result.is_ok() {
+                        result = Err(format!("read cookie directory: {e}"));
+                    }
+                    continue;
+                }
+            };
+            let name = entry.file_name();
+            let strict_backup = name
+                .to_str()
+                .and_then(|n| n.strip_prefix("cookies.broken-"))
+                .is_some_and(|digits| {
+                    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                });
+            // Не следуем symlink: удаляются только обычные файлы строго нашего шаблона.
+            if strict_backup {
+                let file_type = entry
+                    .file_type()
+                    .map(|t| t.is_file())
+                    .map_err(|e| format!("metadata {}: {e}", entry.path().display()));
+                remove_broken_cookie_entry(&entry.path(), file_type, &mut result);
+            }
+        }
+        result
     }
 }
 
@@ -167,13 +232,37 @@ fn read_opt(p: &Path) -> Result<Option<Vec<u8>>, String> {
 
 /// Запись целиком через временный файл рядом и перенос поверх: читатель видит старый или новый файл.
 pub(crate) fn write_atomic(p: &Path, data: &[u8]) -> Result<(), String> {
+    write_atomic_inner(p, data, false)
+}
+
+/// Атомарная запись секрета. На Unix временный файл сразу `0600`, включая повторное использование
+/// оставшегося temp-файла; rename сохраняет эти права у конечного файла.
+pub(crate) fn write_secret_atomic(p: &Path, data: &[u8]) -> Result<(), String> {
+    write_atomic_inner(p, data, true)
+}
+
+fn write_atomic_inner(p: &Path, data: &[u8], secret: bool) -> Result<(), String> {
     use std::io::Write;
+    #[cfg(not(unix))]
+    let _ = secret;
     let dir = p.parent().ok_or("no parent")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("mkdir: {e}"))?;
     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp = dir.join(format!(".{name}.app-restore.tmp"));
     let res = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut options = std::fs::File::options();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        if secret {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut f = options.open(&tmp)?;
+        #[cfg(unix)]
+        if secret {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         f.write_all(data)?;
         f.sync_all()?;
         std::fs::rename(&tmp, p)
@@ -198,6 +287,31 @@ struct Snapshot {
     v: u32,
     account: String,
     cookies: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Generation {
+    id: u64,
+    chunks: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct SnapshotHeader {
+    active: Option<Generation>,
+    #[serde(default)]
+    pending_delete: Vec<Generation>,
+}
+
+impl SnapshotHeader {
+    fn validate(&self) -> Result<(), String> {
+        let mut ids = std::collections::HashSet::new();
+        for generation in self.active.iter().chain(self.pending_delete.iter()) {
+            if generation.chunks == 0 || !ids.insert(generation.id) {
+                return Err("bad snapshot header".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -228,19 +342,42 @@ pub struct AccountEntry {
 
 /// Список аккаунтов: кто входил (`known`, со снимком или без) плюс папки с копиями (`counts`,
 /// имя папки — `library::account_dir_name`). Нынешний вход — всегда в списке и «сохранён».
-pub fn account_list(known: &[(String, bool)], counts: &[(String, usize)], current: Option<&str>) -> Vec<AccountEntry> {
+pub fn account_list(
+    known: &[(String, bool)],
+    counts: &[(String, usize)],
+    current: Option<&str>,
+) -> Vec<AccountEntry> {
     let folder = |e: &str| crate::library::account_dir_name(e).ok();
-    let count = |e: &str| folder(e).and_then(|f| counts.iter().find(|(n, _)| *n == f)).map_or(0, |c| c.1);
+    let count = |e: &str| {
+        folder(e)
+            .and_then(|f| counts.iter().find(|(n, _)| *n == f))
+            .map_or(0, |c| c.1)
+    };
     let mut out: Vec<AccountEntry> = known
         .iter()
-        .map(|(e, saved)| AccountEntry { email: e.clone(), copies: count(e), saved: *saved, current: false })
+        .map(|(e, saved)| AccountEntry {
+            email: e.clone(),
+            copies: count(e),
+            saved: *saved,
+            current: false,
+        })
         .collect();
     if let Some(c) = current.filter(|c| !out.iter().any(|a| same_id(&a.email, c))) {
-        out.push(AccountEntry { email: c.to_string(), copies: count(c), saved: true, current: false });
+        out.push(AccountEntry {
+            email: c.to_string(),
+            copies: count(c),
+            saved: true,
+            current: false,
+        });
     }
     for (f, n) in counts {
         if !out.iter().any(|a| folder(&a.email).as_deref() == Some(f)) {
-            out.push(AccountEntry { email: f.clone(), copies: *n, saved: false, current: false });
+            out.push(AccountEntry {
+                email: f.clone(),
+                copies: *n,
+                saved: false,
+                current: false,
+            });
         }
     }
     for a in &mut out {
@@ -264,49 +401,73 @@ pub struct Sessions {
 }
 
 impl Sessions {
-    pub fn new(index_path: PathBuf, store: Arc<dyn SecretStore>, auth: Arc<dyn IpatoolAuth>, chunk: usize) -> Self {
-        Self { index_path, store, auth, chunk: chunk.max(1), index_lock: Mutex::new(()) }
+    pub fn new(
+        index_path: PathBuf,
+        store: Arc<dyn SecretStore>,
+        auth: Arc<dyn IpatoolAuth>,
+        chunk: usize,
+    ) -> Self {
+        Self {
+            index_path,
+            store,
+            auth,
+            chunk: chunk.max(1),
+            index_lock: Mutex::new(()),
+        }
     }
 
     /// Боевое: снимки в Keychain / Credential Manager, ipatool в `~/.ipatool`.
     pub fn real(index_path: PathBuf, home: &Path) -> Self {
-        let chunk = if cfg!(windows) { CHUNK_WINDOWS } else { CHUNK_MAC };
-        Self::new(index_path, Arc::new(KeyringStore::new(SNAPSHOT_SERVICE)), Arc::new(RealAuth::new(home.join(".ipatool"))), chunk)
+        let chunk = if cfg!(windows) {
+            CHUNK_WINDOWS
+        } else {
+            CHUNK_MAC
+        };
+        Self::new(
+            index_path,
+            Arc::new(KeyringStore::new(SNAPSHOT_SERVICE)),
+            Arc::new(RealAuth::new(home.join(".ipatool"))),
+            chunk,
+        )
     }
 
     fn load(&self) -> Index {
-        std::fs::read(&self.index_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        std::fs::read(&self.index_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
     }
 
-    fn edit(&self, f: impl FnOnce(&mut Index)) {
+    fn edit(&self, f: impl FnOnce(&mut Index)) -> Result<(), String> {
         let _one = self.index_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut ix = self.load();
         f(&mut ix);
-        match serde_json::to_vec_pretty(&ix) {
-            Ok(b) => {
-                if let Err(e) = write_atomic(&self.index_path, &b) {
-                    crate::log::write("accounts index", &e.to_string());
-                }
-            }
-            Err(e) => crate::log::write("accounts index", &format!("{e}")),
-        }
+        let b = serde_json::to_vec_pretty(&ix).map_err(|e| e.to_string())?;
+        write_atomic(&self.index_path, &b)
     }
 
     /// Кто входил: (адрес, есть ли снимок).
     pub fn known(&self) -> Vec<(String, bool)> {
         let _one = self.index_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.load().accounts.into_iter().map(|k| (k.email, k.saved)).collect()
+        self.load()
+            .accounts
+            .into_iter()
+            .map(|k| (k.email, k.saved))
+            .collect()
     }
 
     /// Запомнить адрес (без снимка, если его ещё нет).
     /// Явный вход: адрес в списке (без снимка, если его ещё нет), отметка «забыли» снята.
-    pub fn remember(&self, email: &str) {
+    pub fn remember(&self, email: &str) -> Result<(), String> {
         self.edit(|ix| {
             ix.forgotten.retain(|f| !same_id(f, email));
             if !ix.accounts.iter().any(|k| same_id(&k.email, email)) {
-                ix.accounts.push(Known { email: email.trim().to_string(), saved: false });
+                ix.accounts.push(Known {
+                    email: email.trim().to_string(),
+                    saved: false,
+                });
             }
-        });
+        })
     }
 
     /// Этот Apple ID «забыли» и с тех пор в него явно не входили.
@@ -315,85 +476,294 @@ impl Sessions {
         self.load().forgotten.iter().any(|f| same_id(f, email))
     }
 
-    fn set_saved(&self, email: &str, saved: bool) {
-        self.edit(|ix| match ix.accounts.iter_mut().find(|k| same_id(&k.email, email)) {
-            Some(k) => k.saved = saved,
-            None => ix.accounts.push(Known { email: email.trim().to_string(), saved }),
-        });
+    fn set_saved(&self, email: &str, saved: bool) -> Result<(), String> {
+        self.edit(
+            |ix| match ix.accounts.iter_mut().find(|k| same_id(&k.email, email)) {
+                Some(k) => k.saved = saved,
+                None => ix.accounts.push(Known {
+                    email: email.trim().to_string(),
+                    saved,
+                }),
+            },
+        )
     }
 
-    /// Кусок `i` поколения `generation` (`None` — первый формат `v1`, куски `<id>#i`).
-    fn chunk_user(k: &str, generation: Option<u64>, i: usize) -> String {
-        match generation {
-            Some(g) => format!("{k}#{g}.{i}"),
-            None => format!("{k}#{i}"),
+    /// Кусок поколения. `id=0` зарезервирован для старых v1-имён `<id>#i`.
+    fn chunk_user(k: &str, generation: Generation, i: usize) -> String {
+        if generation.id == 0 {
+            format!("{k}#{i}")
+        } else {
+            format!("{k}#{}.{i}", generation.id)
         }
     }
 
-    /// Заголовок снимка: поколение и число кусков. `v2:<поколение>:<N>`, старый `v1:<N>`.
-    fn header(&self, k: &str) -> Result<Option<(Option<u64>, usize)>, String> {
-        let Some(h) = self.store.get(k)? else { return Ok(None) };
+    /// v3 хранит только поколения и числа кусков. v1/v2 читаются как active-only и переводятся
+    /// в v3 при ближайшем изменении; read-only восстановление не требует права записи в Keychain.
+    fn header(&self, k: &str) -> Result<Option<SnapshotHeader>, String> {
+        let Some(h) = self.store.get(k)? else {
+            return Ok(None);
+        };
         let h = std::str::from_utf8(&h).map_err(|_| "bad snapshot header")?;
         let parsed = if let Some(n) = h.strip_prefix("v1:") {
-            n.parse().ok().map(|n| (None, n))
+            SnapshotHeader {
+                active: Some(Generation {
+                    id: 0,
+                    chunks: n.parse().map_err(|_| "bad snapshot header")?,
+                }),
+                pending_delete: vec![],
+            }
+        } else if let Some(rest) = h.strip_prefix("v2:") {
+            let (id, n) = rest.split_once(':').ok_or("bad snapshot header")?;
+            let id = id.parse().map_err(|_| "bad snapshot header")?;
+            if id == 0 {
+                return Err("bad snapshot header".into());
+            }
+            SnapshotHeader {
+                active: Some(Generation {
+                    id,
+                    chunks: n.parse().map_err(|_| "bad snapshot header")?,
+                }),
+                pending_delete: vec![],
+            }
+        } else if let Some(json) = h.strip_prefix("v3:") {
+            serde_json::from_str(json).map_err(|_| "bad snapshot header")?
         } else {
-            h.strip_prefix("v2:").and_then(|r| r.split_once(':')).and_then(|(g, n)| Some((Some(g.parse().ok()?), n.parse().ok()?)))
+            return Err("bad snapshot header".into());
         };
-        parsed.map(Some).ok_or_else(|| "bad snapshot header".to_string())
+        parsed.validate()?;
+        Ok(Some(parsed))
     }
 
-    /// Новый снимок рядом со старым: куски нового поколения, затем заголовок, затем старые куски
-    /// убираются. Запись оборвалась — заголовок и куски старого снимка целы, новые убраны.
-    fn put_blob(&self, k: &str, blob: &[u8]) -> Result<(), String> {
-        let old = self.header(k).ok().flatten();
-        let generation = old.and_then(|o| o.0).map_or(1, |g| g.wrapping_add(1));
-        let parts: Vec<&[u8]> = blob.chunks(self.chunk).collect();
-        let undo = |upto: usize| {
-            for i in 1..=upto {
-                let _ = self.store.delete(&Self::chunk_user(k, Some(generation), i));
+    fn write_header(&self, k: &str, header: &SnapshotHeader) -> Result<(), String> {
+        header.validate()?;
+        let mut encoded = b"v3:".to_vec();
+        encoded.extend(serde_json::to_vec(header).map_err(|e| e.to_string())?);
+        self.store.set(k, &encoded)
+    }
+
+    fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
+        if cancel.load(Ordering::SeqCst) {
+            Err("cancelled: keychain answered too late".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Повторная уборка всех pending-поколений. Ошибка одного delete не мешает остальным;
+    /// заголовок после каждого поколения фиксирует, что ещё надо удалить. Tombstone/active не
+    /// затрагиваются. При отмене уже сделанные удаления тоже сначала отражаются в manifest.
+    fn collect_pending(
+        &self,
+        k: &str,
+        mut header: SnapshotHeader,
+        cancel: &AtomicBool,
+    ) -> Result<SnapshotHeader, String> {
+        let original = header.pending_delete.clone();
+        let mut remaining = Vec::new();
+        let mut first_error = None;
+        for (pos, generation) in original.iter().copied().enumerate() {
+            let mut keep = false;
+            let mut stopped = false;
+            for i in 1..=generation.chunks {
+                if Self::check_cancel(cancel).is_err() {
+                    keep = true;
+                    stopped = true;
+                    break;
+                }
+                if let Err(e) = self.store.delete(&Self::chunk_user(k, generation, i)) {
+                    keep = true;
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                }
+                if Self::check_cancel(cancel).is_err() {
+                    keep = true;
+                    stopped = true;
+                    break;
+                }
             }
-        };
-        for (i, c) in parts.iter().enumerate() {
-            if let Err(e) = self.store.set(&Self::chunk_user(k, Some(generation), i + 1), c) {
-                undo(i);
-                return Err(e);
+            if keep {
+                remaining.push(generation);
+            }
+            header.pending_delete = remaining
+                .iter()
+                .copied()
+                .chain(original[pos + 1..].iter().copied())
+                .collect();
+            self.write_header(k, &header)?;
+            if stopped {
+                return Err("cancelled: keychain answered too late".into());
             }
         }
-        if let Err(e) = self.store.set(k, format!("v2:{generation}:{}", parts.len()).as_bytes()) {
-            undo(parts.len());
+        header.pending_delete = remaining;
+        if let Some(e) = first_error {
             return Err(e);
         }
-        if let Some((g, n)) = old {
-            for i in 1..=n {
-                let _ = self.store.delete(&Self::chunk_user(k, g, i));
+        Ok(header)
+    }
+
+    /// Откат недописанного/отменённого нового поколения. Если commit уже стал виден, сначала
+    /// возвращаем прежний active; пока новое поколение active, его chunks не удаляются.
+    fn abort_new(
+        &self,
+        k: &str,
+        old: &SnapshotHeader,
+        generation: Generation,
+        written: usize,
+    ) -> Result<(), String> {
+        let mut current = self.header(k)?.unwrap_or_default();
+        if current.active == Some(generation) {
+            current = SnapshotHeader {
+                active: old.active,
+                pending_delete: old
+                    .pending_delete
+                    .iter()
+                    .copied()
+                    .chain([generation])
+                    .collect(),
+            };
+            self.write_header(k, &current)?;
+        } else if !current.pending_delete.contains(&generation) {
+            current.pending_delete.push(generation);
+            self.write_header(k, &current)?;
+        }
+        let mut first_error = None;
+        for i in 1..=written {
+            if let Err(e) = self.store.delete(&Self::chunk_user(k, generation, i))
+                && first_error.is_none()
+            {
+                first_error = Some(e);
             }
         }
-        Ok(())
+        if first_error.is_none() {
+            current.pending_delete.retain(|g| *g != generation);
+            self.write_header(k, &current)?;
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Сначала новое поколение появляется в pending_delete, затем пишутся chunks, и лишь целое
+    /// поколение становится active. Старый active переводится в pending_delete тем же commit.
+    fn put_blob(&self, k: &str, blob: &[u8], cancel: &AtomicBool) -> Result<(), String> {
+        Self::check_cancel(cancel)?;
+        let old = self.header(k)?.unwrap_or_default();
+        let old = self.collect_pending(k, old, cancel)?;
+        Self::check_cancel(cancel)?;
+        let last = old
+            .active
+            .iter()
+            .chain(old.pending_delete.iter())
+            .map(|g| g.id)
+            .max()
+            .unwrap_or(0);
+        let id = last
+            .checked_add(1)
+            .filter(|id| *id != 0)
+            .ok_or("snapshot generation exhausted")?;
+        let generation = Generation {
+            id,
+            chunks: blob.chunks(self.chunk).len(),
+        };
+        let parts: Vec<&[u8]> = blob.chunks(self.chunk).collect();
+        let mut staged = old.clone();
+        staged.pending_delete.push(generation);
+        let staged_write = self.write_header(k, &staged);
+        if staged_write.is_err() || cancel.load(Ordering::SeqCst) {
+            let error = staged_write
+                .err()
+                .unwrap_or_else(|| "cancelled: keychain answered too late".into());
+            return match self.abort_new(k, &old, generation, 0) {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(format!("{error}; cleanup: {cleanup}")),
+            };
+        }
+        for (i, part) in parts.iter().enumerate() {
+            if let Err(error) = Self::check_cancel(cancel) {
+                return match self.abort_new(k, &old, generation, i) {
+                    Ok(()) => Err(error),
+                    Err(cleanup) => Err(format!("{error}; cleanup: {cleanup}")),
+                };
+            }
+            let result = self
+                .store
+                .set(&Self::chunk_user(k, generation, i + 1), part);
+            if result.is_err() || cancel.load(Ordering::SeqCst) {
+                let error = result
+                    .err()
+                    .unwrap_or_else(|| "cancelled: keychain answered too late".into());
+                return match self.abort_new(k, &old, generation, i + 1) {
+                    Ok(()) => Err(error),
+                    Err(cleanup) => Err(format!("{error}; cleanup: {cleanup}")),
+                };
+            }
+        }
+        let mut committed = SnapshotHeader {
+            active: Some(generation),
+            pending_delete: old.pending_delete.clone(),
+        };
+        if let Some(active) = old.active {
+            committed.pending_delete.push(active);
+        }
+        if let Err(error) = Self::check_cancel(cancel) {
+            return match self.abort_new(k, &old, generation, parts.len()) {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(format!("{error}; cleanup: {cleanup}")),
+            };
+        }
+        let commit = self.write_header(k, &committed);
+        if commit.is_err() || cancel.load(Ordering::SeqCst) {
+            let error = commit
+                .err()
+                .unwrap_or_else(|| "cancelled: keychain answered too late".into());
+            return match self.abort_new(k, &old, generation, parts.len()) {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(format!("{error}; cleanup: {cleanup}")),
+            };
+        }
+        self.collect_pending(k, committed, cancel).map(|_| ())
     }
 
     fn get_blob(&self, k: &str) -> Result<Option<Vec<u8>>, String> {
-        let Some((g, n)) = self.header(k)? else { return Ok(None) };
+        let Some(header) = self.header(k)? else {
+            return Ok(None);
+        };
+        let Some(generation) = header.active else {
+            return Ok(None);
+        };
         let mut out = Vec::new();
-        for i in 1..=n {
-            out.extend(self.store.get(&Self::chunk_user(k, g, i))?.ok_or("snapshot chunk missing")?);
+        for i in 1..=generation.chunks {
+            out.extend(
+                self.store
+                    .get(&Self::chunk_user(k, generation, i))?
+                    .ok_or("snapshot chunk missing")?,
+            );
         }
         Ok(Some(out))
     }
 
+    /// Tombstone публикуется до удаления chunks: после любого сбоя повторный forget знает все
+    /// поколения. Header остаётся даже после полной уборки, с active=None и пустым pending_delete.
     fn drop_blob(&self, k: &str) -> Result<(), String> {
-        let old = self.header(k).ok().flatten();
-        self.store.delete(k)?;
-        if let Some((g, n)) = old {
-            for i in 1..=n {
-                self.store.delete(&Self::chunk_user(k, g, i))?;
-            }
+        let old = self.header(k)?.unwrap_or_default();
+        let mut pending_delete = old.pending_delete;
+        if let Some(active) = old.active {
+            pending_delete.push(active);
         }
-        Ok(())
+        let tombstone = SnapshotHeader {
+            active: None,
+            pending_delete,
+        };
+        self.write_header(k, &tombstone)?;
+        self.collect_pending(k, tombstone, &AtomicBool::new(false))
+            .map(|_| ())
     }
 
     /// Нынешний вход ipatool целиком.
     pub fn capture(&self) -> Result<Raw, String> {
-        Ok(Raw { account: self.auth.read_account()?, cookies: self.auth.read_cookies()? })
+        Ok(Raw {
+            account: self.auth.read_account()?,
+            cookies: self.auth.read_cookies()?,
+        })
     }
 
     /// Поставить вход ipatool: сначала запись `account`, потом cookies. `None` — убрать.
@@ -432,38 +802,63 @@ impl Sessions {
         self.save_unless(email, &AtomicBool::new(false))
     }
 
-    /// Как `save`, но после чтения (оно может ждать окно разрешения macOS) смотрит `cancel`:
-    /// отменили — ничего не пишет. Иначе поздний ответ записал бы под `email` уже чужой вход.
+    /// Как `save`, но перед/после каждой записи SecretStore смотрит `cancel`. Новое поколение
+    /// при отмене убирается либо остаётся в pending_delete для безопасного повтора.
     pub fn save_unless(&self, email: &str, cancel: &AtomicBool) -> Result<Saved, String> {
+        Self::check_cancel(cancel)?;
         let raw = self.capture()?;
-        if cancel.load(Ordering::SeqCst) {
-            return Err("cancelled: keychain answered too late".into());
-        }
+        Self::check_cancel(cancel)?;
         let Some(account) = raw.account else {
-            self.mark_unsaved(email);
+            self.mark_unsaved(email)?;
             return Ok(Saved::NothingToSave);
         };
-        let snap = Snapshot { v: 1, account: STANDARD.encode(account), cookies: raw.cookies.map(|c| STANDARD.encode(c)) };
+        let snap = Snapshot {
+            v: 1,
+            account: STANDARD.encode(account),
+            cookies: raw.cookies.map(|c| STANDARD.encode(c)),
+        };
         let blob = serde_json::to_vec(&snap).map_err(|e| e.to_string())?;
-        self.put_blob(&key(email), &blob)?;
-        self.set_saved(email, true);
+        self.put_blob(&key(email), &blob, cancel)?;
+        Self::check_cancel(cancel)?;
+        self.set_saved(email, true)?;
         Ok(Saved::Yes)
     }
 
-    /// Снимок `email` (без записи куда-либо). `Ok(None)` — снимка нет.
+    /// Снимок `email` (без записи куда-либо). `Ok(None)` — снимка нет или индекс запрещает его.
     pub fn snapshot_of(&self, email: &str) -> Result<Option<Raw>, String> {
-        let Some(blob) = self.get_blob(&key(email))? else { return Ok(None) };
+        let saved = {
+            let _one = self.index_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.load()
+                .accounts
+                .iter()
+                .any(|k| k.saved && same_id(&k.email, email))
+        };
+        if !saved {
+            return Ok(None);
+        }
+        let Some(blob) = self.get_blob(&key(email))? else {
+            return Ok(None);
+        };
         let snap: Snapshot = serde_json::from_slice(&blob).map_err(|_| "bad snapshot")?;
         let account = STANDARD.decode(&snap.account).map_err(|_| "bad snapshot")?;
-        let cookies = snap.cookies.map(|c| STANDARD.decode(c)).transpose().map_err(|_| "bad snapshot")?;
-        Ok(Some(Raw { account: Some(account), cookies }))
+        let cookies = snap
+            .cookies
+            .map(|c| STANDARD.decode(c))
+            .transpose()
+            .map_err(|_| "bad snapshot")?;
+        Ok(Some(Raw {
+            account: Some(account),
+            cookies,
+        }))
     }
 
     #[cfg(test)]
     /// Вернуть снимок `email` на место ipatool. `Ok(false)` — снимка нет. Если в снимке не было
     /// cookies, нынешние убираются (они чужого аккаунта).
     pub fn restore(&self, email: &str) -> Result<bool, String> {
-        let Some(raw) = self.snapshot_of(email)? else { return Ok(false) };
+        let Some(raw) = self.snapshot_of(email)? else {
+            return Ok(false);
+        };
         self.apply(&raw)?;
         Ok(true)
     }
@@ -473,7 +868,9 @@ impl Sessions {
         if let Err(e) = self.drop_blob(&key(email)) {
             crate::log::write("drop snapshot", &e.to_string());
         }
-        self.set_saved(email, false);
+        if let Err(e) = self.set_saved(email, false) {
+            crate::log::write("accounts index", &e);
+        }
     }
 
     /// «Забыть»: убрать снимок и адрес из списка. Копии не трогаются.
@@ -484,13 +881,17 @@ impl Sessions {
             if !ix.forgotten.iter().any(|f| same_id(f, email)) {
                 ix.forgotten.push(key(email));
             }
-        });
-        Ok(())
+        })
     }
 
     /// Снимок испорчен или не подошёл: в списке «нужен вход».
-    pub fn mark_unsaved(&self, email: &str) {
-        self.set_saved(email, false);
+    pub fn mark_unsaved(&self, email: &str) -> Result<(), String> {
+        self.set_saved(email, false)
+    }
+
+    /// Logout/forget текущего входа удаляет и отложенные повреждённые cookies.
+    pub fn delete_cookies(&self) -> Result<(), String> {
+        self.auth.delete_cookies()
     }
 }
 
@@ -523,9 +924,17 @@ pub struct UseOutcome {
 /// `SaveSessionFailed` — хранилище отказало (например, «Запретить» в окне macOS);
 /// `KeychainWaiting` — окно разрешения ждёт ответа, снимок отменён; `Busy` — очередь к ipatool.
 /// `on_slow` — подсказка про окно macOS, пока ждём связку ключей.
-pub async fn save_current_hinted(session: &Session, sessions: &Arc<Sessions>, email: &str, on_slow: &(dyn Fn() + Send + Sync)) -> Result<(), AppError> {
+pub async fn save_current_hinted(
+    session: &Session,
+    sessions: &Arc<Sessions>,
+    email: &str,
+    on_slow: &(dyn Fn() + Send + Sync),
+) -> Result<(), AppError> {
     let (s, e) = (sessions.clone(), email.to_string());
-    match session.exclusive_cancelable(move |cancel| s.save_unless(&e, cancel), on_slow).await {
+    match session
+        .exclusive_cancelable(move |cancel| s.save_unless(&e, cancel), on_slow)
+        .await
+    {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(err)) => {
             crate::log::write("save session", &err);
@@ -552,13 +961,31 @@ pub async fn prepare_login(
     // Вход мёртв (защёлка с отметкой между запусками): снимать нечего — снимок мёртвой записи
     // при возврате на адрес лишь породил бы лишний перевход сохранённым паролем.
     if session.login_dead() {
-        crate::log::write("login", &format!("previous session of {} is dead, not saved", crate::device::mask_email(cur)));
-        sessions.mark_unsaved(cur);
+        crate::log::write(
+            "login",
+            &format!(
+                "previous session of {} is dead, not saved",
+                crate::device::mask_email(cur)
+            ),
+        );
+        if let Err(e) = sessions.mark_unsaved(cur) {
+            crate::log::write("accounts index", &e);
+            return Err(AppError::SaveSessionFailed);
+        }
         return Ok(());
     }
     if skip_save {
-        crate::log::write("login", &format!("previous session of {} not saved (user chose to go on)", crate::device::mask_email(cur)));
-        sessions.mark_unsaved(cur);
+        crate::log::write(
+            "login",
+            &format!(
+                "previous session of {} not saved (user chose to go on)",
+                crate::device::mask_email(cur)
+            ),
+        );
+        if let Err(e) = sessions.mark_unsaved(cur) {
+            crate::log::write("accounts index", &e);
+            return Err(AppError::SaveSessionFailed);
+        }
         return Ok(());
     }
     match save_current_hinted(session, sessions, cur, on_slow).await {
@@ -570,7 +997,16 @@ pub async fn prepare_login(
 /// Ошибки, при которых вход из снимка мёртв: Apple просит войти заново.
 fn stale(e: &crate::errors::AppError) -> bool {
     use crate::errors::AppError::*;
-    matches!(e, NotLoggedIn | AccountDisabled | AppleChangedLogin | WrongCredentials | CodeRejected | AuthCodeRequired | AccountActionRequired { .. })
+    matches!(
+        e,
+        NotLoggedIn
+            | AccountDisabled
+            | AppleChangedLogin
+            | WrongCredentials
+            | CodeRejected
+            | AuthCodeRequired
+            | AccountActionRequired { .. }
+    )
 }
 
 /// Вход ipatool после шага со связкой ключей, доделанного в фоне: `auth info` (ждёт своей
@@ -585,15 +1021,20 @@ pub async fn settled_login(session: &Session, sessions: &Arc<Sessions>) -> Optio
             return None;
         }
     };
-    match session.check_token().await {
+    match session.check_replacement_token().await {
         Err(e) if stale(&e) => {
-            sessions.mark_unsaved(&acc.email);
+            session.reject_replacement();
+            if let Err(e) = sessions.mark_unsaved(&acc.email) {
+                crate::log::write("accounts index", &e);
+            }
             None
         }
         other => {
             if let Err(e) = other {
                 crate::log::write("settled login: token check", &e.to_string());
             }
+            // Как и при обычном restore, сеть не считается мёртвым входом; stale выше не подтверждает.
+            session.confirm_live_replacement();
             Some(acc)
         }
     }
@@ -611,7 +1052,12 @@ pub async fn settled_login(session: &Session, sessions: &Arc<Sessions>) -> Optio
 /// не удался — вход ipatool убирается совсем (`kept: false`). Чужой адрес — снимок удаляется,
 /// мёртвый вход — «нужен вход». Сеть недоступна на шаге 3 — вход оставляем.
 #[cfg(test)]
-pub async fn switch_to(session: &Session, sessions: &Arc<Sessions>, current: Option<&str>, email: &str) -> UseOutcome {
+pub async fn switch_to(
+    session: &Session,
+    sessions: &Arc<Sessions>,
+    current: Option<&str>,
+    email: &str,
+) -> UseOutcome {
     switch_to_with(session, sessions, current, email, false, &|| {}).await
 }
 
@@ -626,20 +1072,36 @@ pub async fn switch_to_with(
     skip_save: bool,
     on_slow: &(dyn Fn() + Send + Sync),
 ) -> UseOutcome {
-    let kept = |error| UseOutcome { kept: true, error, ..Default::default() };
+    let kept = |error| UseOutcome {
+        kept: true,
+        error,
+        ..Default::default()
+    };
     if let Some(cur) = current {
         if same_id(cur, email) {
             if let Ok(Some(acc)) = session.info().await
                 && same_id(&acc.email, email)
             {
-                return UseOutcome { restored: true, account: Some(acc), ..Default::default() };
+                return UseOutcome {
+                    restored: true,
+                    account: Some(acc),
+                    ..Default::default()
+                };
             }
-        } else if let Err(e) = prepare_login(session, sessions, Some(cur), email, skip_save, on_slow).await {
-            return UseOutcome { save_failed: true, ..kept(Some(e)) };
+        } else if let Err(e) =
+            prepare_login(session, sessions, Some(cur), email, skip_save, on_slow).await
+        {
+            return UseOutcome {
+                save_failed: true,
+                ..kept(Some(e))
+            };
         }
     }
     let (s, e) = (sessions.clone(), email.to_string());
-    let snap = match session.exclusive_hinted(move || s.snapshot_of(&e), on_slow).await {
+    let snap = match session
+        .exclusive_read_hinted(move || s.snapshot_of(&e), on_slow)
+        .await
+    {
         Ok(Ok(Some(raw))) => raw,
         Ok(Ok(None)) => return kept(None),
         Ok(Err(err)) => {
@@ -651,7 +1113,10 @@ pub async fn switch_to_with(
         Err(e) => return kept(Some(e)),
     };
     let s = sessions.clone();
-    let before = match session.exclusive_hinted(move || s.capture(), on_slow).await {
+    let before = match session
+        .exclusive_read_hinted(move || s.capture(), on_slow)
+        .await
+    {
         Ok(Ok(raw)) => raw,
         Ok(Err(err)) => {
             crate::log::write("restore session", &err);
@@ -662,22 +1127,41 @@ pub async fn switch_to_with(
     let rollback = |before: Raw| {
         let s = sessions.clone();
         async move {
-            match session.exclusive_hinted(move || s.rollback(&before), on_slow).await {
-                Ok(ok) => UseOutcome { kept: ok, ..Default::default() },
+            match session
+                .exclusive_hinted(move || s.rollback(&before), on_slow)
+                .await
+            {
+                Ok(ok) => UseOutcome {
+                    kept: ok,
+                    ..Default::default()
+                },
                 // откат ещё пишет: каким будет вход, узнаем, когда допишет
-                Err(e) => UseOutcome { error: Some(e), unsettled: true, ..Default::default() },
+                Err(e) => UseOutcome {
+                    error: Some(e),
+                    unsettled: true,
+                    ..Default::default()
+                },
             }
         }
     };
     let s = sessions.clone();
-    match session.exclusive_hinted(move || s.apply(&snap), on_slow).await {
+    match session
+        .exclusive_replace_hinted(move || s.apply(&snap), on_slow)
+        .await
+    {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
             crate::log::write("restore session", &err);
             return rollback(before).await;
         }
         // запись ещё ждёт окна и доделается сама: каким будет вход, заранее не знаем
-        Err(e) => return UseOutcome { error: Some(e), unsettled: true, ..Default::default() },
+        Err(e) => {
+            return UseOutcome {
+                error: Some(e),
+                unsettled: true,
+                ..Default::default()
+            };
+        }
     }
     let acc = match session.info().await {
         Ok(Some(acc)) if same_id(&acc.email, email) => acc,
@@ -689,13 +1173,18 @@ pub async fn switch_to_with(
             if let Err(e) = other {
                 crate::log::write("restore session", &format!("{e}"));
             }
-            sessions.mark_unsaved(email);
+            if let Err(e) = sessions.mark_unsaved(email) {
+                crate::log::write("accounts index", &e);
+            }
             return rollback(before).await;
         }
     };
-    match session.check_token().await {
+    match session.check_replacement_token().await {
         Err(e) if stale(&e) => {
-            sessions.mark_unsaved(email);
+            session.reject_replacement();
+            if let Err(e) = sessions.mark_unsaved(email) {
+                crate::log::write("accounts index", &e);
+            }
             rollback(before).await
         }
         other => {
@@ -703,7 +1192,12 @@ pub async fn switch_to_with(
                 // сеть или серверы Apple: вход оставляем, его проверит первый же запрос
                 crate::log::write("token check", &format!("{e}"));
             }
-            UseOutcome { restored: true, account: Some(acc), ..Default::default() }
+            session.confirm_live_replacement();
+            UseOutcome {
+                restored: true,
+                account: Some(acc),
+                ..Default::default()
+            }
         }
     }
 }
@@ -722,6 +1216,8 @@ pub(crate) mod fake {
         pub fail_sets: AtomicBool,
         /// Сколько записей ещё пройдёт, дальше падают (`None` — без предела).
         pub sets_left: Mutex<Option<usize>>,
+        /// Число отказов удаления по имени записи: проверка повторной уборки сирот.
+        pub fail_deletes: Mutex<HashMap<String, u32>>,
     }
     impl SecretStore for MemStore {
         fn get(&self, user: &str) -> Result<Option<Vec<u8>>, String> {
@@ -740,10 +1236,19 @@ pub(crate) mod fake {
             if self.max.is_some_and(|m| data.len() > m) {
                 return Err("too long".into());
             }
-            self.items.lock().unwrap().insert(user.into(), data.to_vec());
+            self.items
+                .lock()
+                .unwrap()
+                .insert(user.into(), data.to_vec());
             Ok(())
         }
         fn delete(&self, user: &str) -> Result<(), String> {
+            if let Some(n) = self.fail_deletes.lock().unwrap().get_mut(user)
+                && *n > 0
+            {
+                *n -= 1;
+                return Err("keychain delete failed".into());
+            }
             self.items.lock().unwrap().remove(user);
             Ok(())
         }
@@ -762,11 +1267,15 @@ pub(crate) mod fake {
         pub write_hang: Mutex<Option<std::time::Duration>>,
     }
     fn take(n: &AtomicU32) -> bool {
-        n.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1)).is_ok()
+        n.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+            .is_ok()
     }
     impl MemAuth {
         pub fn state(&self) -> Raw {
-            Raw { account: self.account.lock().unwrap().clone(), cookies: self.cookies.lock().unwrap().clone() }
+            Raw {
+                account: self.account.lock().unwrap().clone(),
+                cookies: self.cookies.lock().unwrap().clone(),
+            }
         }
     }
     impl IpatoolAuth for MemAuth {
@@ -830,15 +1339,32 @@ mod tests {
 
     fn env(max: Option<usize>, chunk: usize) -> Env {
         let t = tempfile::tempdir().unwrap();
-        let store = Arc::new(MemStore { max, ..Default::default() });
+        let store = Arc::new(MemStore {
+            max,
+            ..Default::default()
+        });
         let auth = Arc::new(MemAuth::default());
         let index = t.path().join("data/accounts.json");
-        let s = Arc::new(Sessions::new(index.clone(), store.clone(), auth.clone(), chunk));
-        Env { _t: t, store, auth, s, index }
+        let s = Arc::new(Sessions::new(
+            index.clone(),
+            store.clone(),
+            auth.clone(),
+            chunk,
+        ));
+        Env {
+            _t: t,
+            store,
+            auth,
+            s,
+            index,
+        }
     }
 
     fn raw(token: &[u8], cookies: Option<&[u8]>) -> Raw {
-        Raw { account: Some(token.to_vec()), cookies: cookies.map(<[u8]>::to_vec) }
+        Raw {
+            account: Some(token.to_vec()),
+            cookies: cookies.map(<[u8]>::to_vec),
+        }
     }
 
     impl Env {
@@ -857,7 +1383,10 @@ mod tests {
             self.ipatool_as(b"token-me", Some(b"c-me"));
         }
         fn has_blob(&self, email: &str) -> bool {
-            self.store.items.lock().unwrap().contains_key(email)
+            self.s
+                .header(&key(email))
+                .unwrap()
+                .is_some_and(|h| h.active.is_some())
         }
     }
 
@@ -872,7 +1401,13 @@ mod tests {
         assert_eq!(e.auth.state(), raw(b"token-me", Some(b"cookie-me")));
         assert_eq!(e.s.restore(OTHER), Ok(true));
         assert_eq!(e.auth.state(), raw(b"token-other", Some(b"cookie-other")));
-        assert_eq!(e.s.known(), vec![(ME.to_string(), true), ("Other@Example.com".to_string(), true)]);
+        assert_eq!(
+            e.s.known(),
+            vec![
+                (ME.to_string(), true),
+                ("Other@Example.com".to_string(), true)
+            ]
+        );
     }
 
     #[test]
@@ -896,10 +1431,14 @@ mod tests {
     #[test]
     fn save_without_ipatool_account_is_nothing_to_save() {
         let e = env(None, CHUNK_MAC);
-        e.s.remember(ME);
+        e.s.remember(ME).unwrap();
         assert_eq!(e.s.save(ME), Ok(Saved::NothingToSave));
         assert!(e.store.items.lock().unwrap().is_empty());
-        assert_eq!(e.s.known(), vec![(ME.to_string(), false)], "честно: для него нужен вход");
+        assert_eq!(
+            e.s.known(),
+            vec![(ME.to_string(), false)],
+            "честно: для него нужен вход"
+        );
     }
 
     #[test]
@@ -910,6 +1449,407 @@ mod tests {
         assert!(e.store.items.lock().unwrap().is_empty());
     }
 
+    fn assert_all_chunks_tracked(items: &std::collections::HashMap<String, Vec<u8>>, email: &str) {
+        let mut tracked = std::collections::HashSet::new();
+        if let Some(header) = items.get(email) {
+            let text = std::str::from_utf8(header).unwrap();
+            let add = |tracked: &mut std::collections::HashSet<String>, id: u64, chunks: usize| {
+                for i in 1..=chunks {
+                    tracked.insert(if id == 0 {
+                        format!("{email}#{i}")
+                    } else {
+                        format!("{email}#{id}.{i}")
+                    });
+                }
+            };
+            if let Some(n) = text.strip_prefix("v1:") {
+                add(&mut tracked, 0, n.parse().unwrap());
+            } else if let Some(rest) = text.strip_prefix("v2:") {
+                let (id, n) = rest.split_once(':').unwrap();
+                add(&mut tracked, id.parse().unwrap(), n.parse().unwrap());
+            } else if let Some(json) = text.strip_prefix("v3:") {
+                let h: serde_json::Value = serde_json::from_str(json).unwrap();
+                if let Some(g) = h.get("active").and_then(|g| g.as_object()) {
+                    add(
+                        &mut tracked,
+                        g["id"].as_u64().unwrap(),
+                        g["chunks"].as_u64().unwrap() as usize,
+                    );
+                }
+                for g in h["pending_delete"].as_array().unwrap() {
+                    add(
+                        &mut tracked,
+                        g["id"].as_u64().unwrap(),
+                        g["chunks"].as_u64().unwrap() as usize,
+                    );
+                }
+            }
+        }
+        for name in items.keys().filter(|name| name.as_str() != email) {
+            assert!(
+                tracked.contains(name),
+                "untracked secret chunk remains: {name}"
+            );
+        }
+    }
+
+    fn assert_no_chunks(e: &Env) {
+        let items = e.store.items.lock().unwrap();
+        let left: Vec<&String> = items.keys().filter(|name| name.as_str() != ME).collect();
+        assert!(left.is_empty(), "secret chunks survived cleanup: {left:?}");
+    }
+
+    #[test]
+    fn orphan_retry_covers_every_deletion_fault_during_replace_and_forget() {
+        for target in 1..=6 {
+            let e = env(None, 32);
+            e.ipatool_as(&[b'a'; 90], Some(&[b'c'; 40]));
+            e.s.save(ME).unwrap();
+            let old_chunks: Vec<String> = e
+                .store
+                .items
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|name| name.as_str() != ME)
+                .cloned()
+                .collect();
+            let Some(target_name) = old_chunks.get(target - 1).cloned() else {
+                break;
+            };
+            e.ipatool_as(&[b'b'; 110], Some(&[b'd'; 50]));
+            e.store.fail_deletes.lock().unwrap().insert(target_name, 1);
+            let _ = e.s.save(ME);
+            assert_all_chunks_tracked(&e.store.items.lock().unwrap(), ME);
+            let _ = e.s.forget(ME);
+            assert_no_chunks(&e);
+
+            let e = env(None, 32);
+            e.ipatool_as(&[b'a'; 90], Some(&[b'c'; 40]));
+            e.s.save(ME).unwrap();
+            let chunks: Vec<String> = e
+                .store
+                .items
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|name| name.as_str() != ME)
+                .cloned()
+                .collect();
+            e.store
+                .fail_deletes
+                .lock()
+                .unwrap()
+                .insert(chunks[target - 1].clone(), 1);
+            assert!(e.s.forget(ME).is_err(), "deletion failure must be visible");
+            let tombstone = e.s.header(ME).unwrap().unwrap();
+            assert!(
+                tombstone.active.is_none() && !tombstone.pending_delete.is_empty(),
+                "failed chunks remain retryable"
+            );
+            assert_all_chunks_tracked(&e.store.items.lock().unwrap(), ME);
+            e.s.forget(ME).unwrap();
+            assert_no_chunks(&e);
+        }
+    }
+
+    #[derive(Default)]
+    struct CancelStore {
+        inner: MemStore,
+        cancel: AtomicBool,
+        sets: std::sync::atomic::AtomicUsize,
+        deletes: std::sync::atomic::AtomicUsize,
+        cancel_set: Mutex<Option<usize>>,
+        cancel_delete: Mutex<Option<usize>>,
+    }
+
+    impl CancelStore {
+        fn trip(count: usize, target: &Mutex<Option<usize>>, cancel: &AtomicBool) {
+            let mut target = target.lock().unwrap();
+            if *target == Some(count) {
+                *target = None;
+                cancel.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl SecretStore for CancelStore {
+        fn get(&self, user: &str) -> Result<Option<Vec<u8>>, String> {
+            self.inner.get(user)
+        }
+        fn set(&self, user: &str, data: &[u8]) -> Result<(), String> {
+            let count = self.sets.fetch_add(1, Ordering::SeqCst) + 1;
+            let result = self.inner.set(user, data);
+            Self::trip(count, &self.cancel_set, &self.cancel);
+            result
+        }
+        fn delete(&self, user: &str) -> Result<(), String> {
+            let count = self.deletes.fetch_add(1, Ordering::SeqCst) + 1;
+            let result = self.inner.delete(user);
+            Self::trip(count, &self.cancel_delete, &self.cancel);
+            result
+        }
+    }
+
+    struct CancelEnv {
+        _t: tempfile::TempDir,
+        store: Arc<CancelStore>,
+        auth: Arc<MemAuth>,
+        s: Arc<Sessions>,
+    }
+
+    fn cancel_env() -> CancelEnv {
+        let t = tempfile::tempdir().unwrap();
+        let store = Arc::new(CancelStore::default());
+        let auth = Arc::new(MemAuth::default());
+        let s = Arc::new(Sessions::new(
+            t.path().join("accounts.json"),
+            store.clone(),
+            auth.clone(),
+            32,
+        ));
+        CancelEnv {
+            _t: t,
+            store,
+            auth,
+            s,
+        }
+    }
+
+    impl CancelEnv {
+        fn login(&self, byte: u8) {
+            *self.auth.account.lock().unwrap() = Some(vec![byte; 90]);
+            *self.auth.cookies.lock().unwrap() = Some(vec![byte.wrapping_add(1); 40]);
+        }
+        fn assert_tracked(&self) {
+            assert_all_chunks_tracked(&self.store.inner.items.lock().unwrap(), ME);
+        }
+        fn assert_cleaned(&self) {
+            let items = self.store.inner.items.lock().unwrap();
+            let left: Vec<&String> = items.keys().filter(|name| name.as_str() != ME).collect();
+            assert!(
+                left.is_empty(),
+                "secret chunks survived cancellation cleanup: {left:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancellation_after_every_secret_store_set_cleans_or_tracks_the_new_generation() {
+        let control = cancel_env();
+        control.login(b'a');
+        control.s.save(ME).unwrap();
+        control.login(b'b');
+        let before = control.store.sets.load(Ordering::SeqCst);
+        control.s.save(ME).unwrap();
+        let writes = control.store.sets.load(Ordering::SeqCst) - before;
+        assert!(writes >= 2, "chunk writes and a header commit are covered");
+        for target in 1..=writes {
+            let e = cancel_env();
+            e.login(b'a');
+            e.s.save(ME).unwrap();
+            e.login(b'b');
+            let base = e.store.sets.load(Ordering::SeqCst);
+            *e.store.cancel_set.lock().unwrap() = Some(base + target);
+            assert!(
+                e.s.save_unless(ME, &e.store.cancel).is_err(),
+                "set #{target} observed cancellation"
+            );
+            e.assert_tracked();
+            let _ = e.s.forget(ME);
+            e.assert_cleaned();
+        }
+    }
+
+    #[test]
+    fn cancellation_after_every_old_chunk_delete_leaves_a_retryable_manifest() {
+        let control = cancel_env();
+        control.login(b'a');
+        control.s.save(ME).unwrap();
+        control.login(b'b');
+        let before = control.store.deletes.load(Ordering::SeqCst);
+        control.s.save(ME).unwrap();
+        let deletes = control.store.deletes.load(Ordering::SeqCst) - before;
+        assert!(deletes > 1, "multi-chunk deletion is covered");
+        for target in 1..=deletes {
+            let e = cancel_env();
+            e.login(b'a');
+            e.s.save(ME).unwrap();
+            e.login(b'b');
+            let base = e.store.deletes.load(Ordering::SeqCst);
+            *e.store.cancel_delete.lock().unwrap() = Some(base + target);
+            assert!(
+                e.s.save_unless(ME, &e.store.cancel).is_err(),
+                "delete #{target} observed cancellation"
+            );
+            e.assert_tracked();
+            let _ = e.s.forget(ME);
+            e.assert_cleaned();
+        }
+    }
+
+    #[test]
+    fn unsaved_and_orphaned_blobs_fail_closed() {
+        let e = env(None, CHUNK_MAC);
+        e.ipatool_as(b"opaque-a", Some(b"cookie-a"));
+        e.s.save(ME).unwrap();
+        e.s.mark_unsaved(ME).unwrap();
+        assert_eq!(
+            e.s.snapshot_of(ME),
+            Ok(None),
+            "saved=false invalidates the old blob"
+        );
+        assert_eq!(e.s.restore(ME), Ok(false));
+        e.s.set_saved(ME, true).unwrap();
+        assert!(e.s.snapshot_of(ME).is_ok());
+        e.s.forget(ME).unwrap();
+        assert_eq!(
+            e.s.snapshot_of(ME),
+            Ok(None),
+            "a tombstone never exposes retained chunks"
+        );
+
+        let orphan = env(None, CHUNK_MAC);
+        orphan.ipatool_as(b"opaque-b", None);
+        orphan.s.save(ME).unwrap();
+        std::fs::write(&orphan.index, br#"{"accounts":[],"forgotten":[]}"#).unwrap();
+        assert_eq!(
+            orphan.s.snapshot_of(ME),
+            Ok(None),
+            "an index-less blob is an orphan"
+        );
+    }
+
+    #[test]
+    fn v1_and_v2_snapshots_restore_and_migrate_on_the_next_save() {
+        for version in [1, 2] {
+            let e = env(None, CHUNK_MAC);
+            let snap = Snapshot {
+                v: 1,
+                account: STANDARD.encode(b"legacy-opaque"),
+                cookies: Some(STANDARD.encode(b"legacy-cookie")),
+            };
+            let blob = serde_json::to_vec(&snap).unwrap();
+            let (header, chunk_name) = if version == 1 {
+                ("v1:1".to_string(), format!("{ME}#1"))
+            } else {
+                ("v2:7:1".to_string(), format!("{ME}#7.1"))
+            };
+            e.store.set(ME, header.as_bytes()).unwrap();
+            e.store.set(&chunk_name, &blob).unwrap();
+            e.s.set_saved(ME, true).unwrap();
+            assert_eq!(e.s.restore(ME), Ok(true));
+            assert_eq!(
+                e.auth.state(),
+                raw(b"legacy-opaque", Some(b"legacy-cookie"))
+            );
+            e.ipatool_as(b"new-opaque", Some(b"new-cookie"));
+            e.s.save(ME).unwrap();
+            let header = e.store.items.lock().unwrap().get(ME).cloned().unwrap();
+            assert!(
+                std::str::from_utf8(&header).unwrap().starts_with("v3:"),
+                "legacy header migrated"
+            );
+            assert_all_chunks_tracked(&e.store.items.lock().unwrap(), ME);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_auth_cookies_have_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let a = RealAuth::new(t.path().join(".ipatool"));
+        a.write_cookies(b"opaque-cookie").unwrap();
+        let mode = std::fs::metadata(t.path().join(".ipatool/cookies"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        a.write_cookies(b"opaque-cookie-2").unwrap();
+        let mode = std::fs::metadata(t.path().join(".ipatool/cookies"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "replacement remains restrictive");
+    }
+
+    #[test]
+    fn delete_cookies_removes_only_strict_regular_broken_backups() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join(".ipatool");
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = RealAuth::new(dir.clone());
+        for name in ["cookies", "cookies.broken-0", "cookies.broken-123456"] {
+            std::fs::write(dir.join(name), b"opaque").unwrap();
+        }
+        for name in [
+            "cookies.broken-",
+            "cookies.broken-12x",
+            "cookies.broken-1.extra",
+            "other",
+        ] {
+            std::fs::write(dir.join(name), b"keep").unwrap();
+        }
+        std::fs::create_dir(dir.join("cookies.broken-999")).unwrap();
+        a.delete_cookies().unwrap();
+        a.delete_cookies().unwrap();
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "cookies.broken-",
+                "cookies.broken-1.extra",
+                "cookies.broken-12x",
+                "cookies.broken-999",
+                "other"
+            ]
+        );
+    }
+
+    #[test]
+    fn broken_cookie_metadata_fault_is_returned_and_does_not_stop_cleanup() {
+        let t = tempfile::tempdir().unwrap();
+        let metadata_fault = t.path().join("cookies.broken-1");
+        let non_regular = t.path().join("cookies.broken-2");
+        let regular = t.path().join("cookies.broken-3");
+        for path in [&metadata_fault, &non_regular, &regular] {
+            std::fs::write(path, b"opaque").unwrap();
+        }
+        let mut result = Ok(());
+        remove_broken_cookie_entry(
+            &metadata_fault,
+            Err("injected metadata fault".into()),
+            &mut result,
+        );
+        assert_eq!(result.as_ref().unwrap_err(), "injected metadata fault");
+        remove_broken_cookie_entry(&non_regular, Ok(false), &mut result);
+        remove_broken_cookie_entry(&regular, Ok(true), &mut result);
+        assert!(
+            metadata_fault.exists(),
+            "unknown file type remains for a later retry"
+        );
+        assert!(non_regular.exists(), "symlink/other file type is skipped");
+        assert!(
+            !regular.exists(),
+            "a metadata fault does not stop later entries"
+        );
+        assert_eq!(
+            result.as_ref().unwrap_err(),
+            "injected metadata fault",
+            "first error is preserved"
+        );
+        remove_broken_cookie_entry(&metadata_fault, Ok(true), &mut result);
+        assert!(
+            !metadata_fault.exists(),
+            "a later cleanup can retry the unknown entry"
+        );
+    }
+
     #[test]
     fn real_auth_cookies_are_files_written_whole() {
         let t = tempfile::tempdir().unwrap();
@@ -918,8 +1858,15 @@ mod tests {
         a.write_cookies(b"c1").unwrap();
         a.write_cookies(b"c2").unwrap();
         assert_eq!(a.read_cookies(), Ok(Some(b"c2".to_vec())));
-        let left: Vec<_> = std::fs::read_dir(t.path().join(".ipatool")).unwrap().map(|x| x.unwrap().file_name()).collect();
-        assert_eq!(left, vec![std::ffi::OsString::from("cookies")], "без временных файлов");
+        let left: Vec<_> = std::fs::read_dir(t.path().join(".ipatool"))
+            .unwrap()
+            .map(|x| x.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            left,
+            vec![std::ffi::OsString::from("cookies")],
+            "без временных файлов"
+        );
         a.delete_cookies().unwrap();
         a.delete_cookies().unwrap();
         assert_eq!(a.read_cookies(), Ok(None));
@@ -933,15 +1880,36 @@ mod tests {
         e.ipatool_as(&token, Some(&cookies));
         e.s.save(ME).unwrap();
         assert!(e.store.items.lock().unwrap().len() > 2, "кусками");
-        assert!(e.store.items.lock().unwrap().values().all(|v| v.len() <= 2560));
+        assert!(
+            e.store
+                .items
+                .lock()
+                .unwrap()
+                .values()
+                .all(|v| v.len() <= 2560)
+        );
         e.ipatool_as(b"x", Some(b"y"));
         assert_eq!(e.s.restore(ME), Ok(true));
-        assert_eq!(e.auth.state(), Raw { account: Some(token), cookies: Some(cookies) });
+        assert_eq!(
+            e.auth.state(),
+            Raw {
+                account: Some(token),
+                cookies: Some(cookies)
+            }
+        );
         e.ipatool_as(b"small", None);
         e.s.save(ME).unwrap();
         assert_eq!(e.store.items.lock().unwrap().len(), 2);
         e.s.forget(ME).unwrap();
-        assert!(e.store.items.lock().unwrap().is_empty());
+        let items = e.store.items.lock().unwrap();
+        assert_eq!(items.len(), 1, "остался только несекретный tombstone");
+        let header = std::str::from_utf8(items.get(ME).unwrap()).unwrap();
+        assert!(header.starts_with("v3:"));
+        let header: serde_json::Value =
+            serde_json::from_str(header.strip_prefix("v3:").unwrap()).unwrap();
+        assert!(
+            header["active"].is_null() && header["pending_delete"].as_array().unwrap().is_empty()
+        );
     }
 
     #[test]
@@ -958,15 +1926,24 @@ mod tests {
             *e.store.sets_left.lock().unwrap() = None;
             e.ipatool_as(b"x", None);
             assert_eq!(e.s.restore(ME), Ok(true), "allowed={allowed}");
-            assert_eq!(e.auth.state(), raw(b"old-token", Some(b"old-cookie")), "allowed={allowed}");
+            assert_eq!(
+                e.auth.state(),
+                raw(b"old-token", Some(b"old-cookie")),
+                "allowed={allowed}"
+            );
             assert_eq!(e.s.known(), vec![(ME.to_string(), true)], "список не врёт");
-            assert_eq!(e.store.items.lock().unwrap().len(), before, "недописанные куски убраны");
+            assert_eq!(
+                e.store.items.lock().unwrap().len(),
+                before,
+                "недописанные куски убраны"
+            );
         }
     }
 
     #[test]
     fn broken_snapshot_is_error_not_panic() {
         let e = env(None, CHUNK_MAC);
+        e.s.set_saved(ME, true).unwrap();
         e.store.set(ME, b"v1:2").unwrap();
         e.store.set(&format!("{ME}#1"), b"{").unwrap();
         assert!(e.s.restore(ME).is_err(), "кусок пропал");
@@ -990,8 +1967,11 @@ mod tests {
         // «забыли» до явного входа
         assert!(e.s.is_forgotten(ME) && !e.s.is_forgotten(OTHER));
         let again = Sessions::new(e.index.clone(), e.store.clone(), e.auth.clone(), CHUNK_MAC);
-        assert!(again.is_forgotten("ME@example.com"), "переживает перезапуск");
-        e.s.remember(ME);
+        assert!(
+            again.is_forgotten("ME@example.com"),
+            "переживает перезапуск"
+        );
+        e.s.remember(ME).unwrap();
         assert!(!e.s.is_forgotten(ME));
     }
 
@@ -1000,52 +1980,156 @@ mod tests {
         let e = env(None, CHUNK_MAC);
         e.ipatool_as(b"SECRET-TOKEN", Some(b"SECRET-COOKIE"));
         e.s.save(ME).unwrap();
-        e.s.remember(OTHER);
-        e.s.remember("OTHER@example.com");
+        e.s.remember(OTHER).unwrap();
+        e.s.remember("OTHER@example.com").unwrap();
         let text = std::fs::read_to_string(&e.index).unwrap();
-        assert!(!text.contains("SECRET") && !text.contains(&STANDARD.encode("SECRET-TOKEN")), "{text}");
-        assert_eq!(e.s.known(), vec![(ME.to_string(), true), (OTHER.to_string(), false)]);
+        assert!(
+            !text.contains("SECRET") && !text.contains(&STANDARD.encode("SECRET-TOKEN")),
+            "{text}"
+        );
+        assert_eq!(
+            e.s.known(),
+            vec![(ME.to_string(), true), (OTHER.to_string(), false)]
+        );
         std::fs::write(&e.index, b"{oops").unwrap();
         assert!(e.s.known().is_empty());
         // старый файл без `forgotten` читается
-        std::fs::write(&e.index, br#"{"accounts":[{"email":"me@example.com","saved":true}]}"#).unwrap();
+        std::fs::write(
+            &e.index,
+            br#"{"accounts":[{"email":"me@example.com","saved":true}]}"#,
+        )
+        .unwrap();
         assert_eq!(e.s.known(), vec![(ME.to_string(), true)]);
     }
 
     #[test]
+    fn index_write_errors_are_returned_and_uncommitted_snapshots_fail_closed() {
+        let e = env(None, CHUNK_MAC);
+        std::fs::create_dir_all(e.index.parent().unwrap()).unwrap();
+        std::fs::create_dir(&e.index).unwrap();
+        assert!(
+            e.s.remember(ME).is_err(),
+            "remember cannot report success without a durable index"
+        );
+        e.ipatool_as(b"opaque-account", Some(b"opaque-cookie"));
+        assert!(
+            e.s.save(ME).is_err(),
+            "save propagates the index commit failure"
+        );
+        assert_eq!(
+            e.s.snapshot_of(ME),
+            Ok(None),
+            "a snapshot without saved=true is not restorable"
+        );
+        assert!(e.s.mark_unsaved(ME).is_err());
+
+        let e = env(None, CHUNK_MAC);
+        e.ipatool_as(b"opaque-account", None);
+        e.s.save(ME).unwrap();
+        std::fs::remove_file(&e.index).unwrap();
+        std::fs::create_dir(&e.index).unwrap();
+        assert!(
+            e.s.forget(ME).is_err(),
+            "forget cannot hide an index failure"
+        );
+    }
+
+    #[test]
     fn account_list_merges_logins_folders_and_current() {
-        let known = vec![(ME.to_string(), true), ("Old@Example.com".to_string(), false)];
-        let counts = vec![(ME.to_string(), 15), ("old@example.com".to_string(), 2), ("folder@example.com".to_string(), 3)];
+        let known = vec![
+            (ME.to_string(), true),
+            ("Old@Example.com".to_string(), false),
+        ];
+        let counts = vec![
+            (crate::library::account_dir_name(ME).unwrap(), 15),
+            (
+                crate::library::account_dir_name("old@example.com").unwrap(),
+                2,
+            ),
+            ("folder@example.com".to_string(), 3),
+        ];
         let l = account_list(&known, &counts, Some("now@example.com"));
         let row = |e: &str| l.iter().find(|a| a.email == e).unwrap().clone();
         assert_eq!(l.len(), 4);
-        assert_eq!(row(ME), AccountEntry { email: ME.into(), copies: 15, saved: true, current: false });
-        assert_eq!(row("Old@Example.com"), AccountEntry { email: "Old@Example.com".into(), copies: 2, saved: false, current: false });
-        assert_eq!(row("folder@example.com"), AccountEntry { email: "folder@example.com".into(), copies: 3, saved: false, current: false });
-        assert_eq!(row("now@example.com"), AccountEntry { email: "now@example.com".into(), copies: 0, saved: true, current: true });
+        assert_eq!(
+            row(ME),
+            AccountEntry {
+                email: ME.into(),
+                copies: 15,
+                saved: true,
+                current: false
+            }
+        );
+        assert_eq!(
+            row("Old@Example.com"),
+            AccountEntry {
+                email: "Old@Example.com".into(),
+                copies: 2,
+                saved: false,
+                current: false
+            }
+        );
+        assert_eq!(
+            row("folder@example.com"),
+            AccountEntry {
+                email: "folder@example.com".into(),
+                copies: 3,
+                saved: false,
+                current: false
+            }
+        );
+        assert_eq!(
+            row("now@example.com"),
+            AccountEntry {
+                email: "now@example.com".into(),
+                copies: 0,
+                saved: true,
+                current: true
+            }
+        );
         let l = account_list(&known, &counts, Some("OLD@example.com"));
-        assert!(l.iter().any(|a| a.email == "Old@Example.com" && a.current && a.saved));
+        assert!(
+            l.iter()
+                .any(|a| a.email == "Old@Example.com" && a.current && a.saved)
+        );
         assert_eq!(l.len(), 3);
         assert!(account_list(&[], &[], None).is_empty());
     }
 
     fn info(email: &str) -> RunResult {
         RunResult {
-            stdout: format!("{{\"level\":\"info\",\"name\":\"Test User\",\"email\":\"{email}\",\"success\":true}}\n"),
+            stdout: format!(
+                "{{\"level\":\"info\",\"name\":\"Test User\",\"email\":\"{email}\",\"success\":true}}\n"
+            ),
             exit_code: 0,
             stderr: String::new(),
         }
     }
     /// Ответ `list-purchases -l 1`: вход живой.
     fn token_ok() -> RunResult {
-        RunResult { stdout: "{\"level\":\"info\",\"count\":0,\"totalCount\":0,\"page\":1,\"apps\":[]}\n".into(), exit_code: 0, stderr: String::new() }
+        RunResult {
+            stdout: "{\"level\":\"info\",\"count\":0,\"totalCount\":0,\"page\":1,\"apps\":[]}\n"
+                .into(),
+            exit_code: 0,
+            stderr: String::new(),
+        }
     }
     fn logged_out() -> RunResult {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ipatool/");
-        RunResult { stdout: std::fs::read_to_string(format!("{dir}purchases-logged-out.jsonl")).unwrap(), exit_code: 1, stderr: String::new() }
+        RunResult {
+            stdout: std::fs::read_to_string(format!("{dir}purchases-logged-out.jsonl")).unwrap(),
+            exit_code: 1,
+            stderr: String::new(),
+        }
     }
     fn busy() -> RunResult {
-        RunResult { stdout: "{\"level\":\"error\",\"error\":\"unexpected status code 503\",\"success\":false}\n".into(), exit_code: 1, stderr: String::new() }
+        RunResult {
+            stdout:
+                "{\"level\":\"error\",\"error\":\"unexpected status code 503\",\"success\":false}\n"
+                    .into(),
+            exit_code: 1,
+            stderr: String::new(),
+        }
     }
 
     fn session(r: &Arc<FakeRunner>) -> Session {
@@ -1064,37 +2148,215 @@ mod tests {
         assert_eq!(r.calls()[1][0], "list-purchases", "токен проверен у Apple");
         // снимок ME успел сохраниться: можно вернуться
         let r = Arc::new(FakeRunner::new(vec![info(ME), token_ok()]));
-        assert!(switch_to(&session(&r), &e.s, Some(OTHER), ME).await.restored);
+        assert!(
+            switch_to(&session(&r), &e.s, Some(OTHER), ME)
+                .await
+                .restored
+        );
         assert_eq!(e.auth.state(), raw(b"token-me", Some(b"c-me")));
     }
 
     #[tokio::test]
     async fn restored_account_requires_action_but_survives_connection_failure() {
         for (detail, keep) in [
-            ("Apple requires action before sign-in can continue: Terms and Conditions", false),
-            ("failed to get bag: lookup init.itunes.apple.com: no such host", true),
-            ("sign-in request failed: apple returned no usable authentication response (HTTP 204)", true),
+            (
+                "Apple requires action before sign-in can continue: Terms and Conditions",
+                false,
+            ),
+            (
+                "failed to get bag: lookup init.itunes.apple.com: no such host",
+                true,
+            ),
+            (
+                "sign-in request failed: apple returned no usable authentication response (HTTP 204)",
+                true,
+            ),
         ] {
             let e = env(None, CHUNK_MAC);
             e.ipatool_as(b"token-me", Some(b"c-me"));
             e.s.save(ME).unwrap();
-            let failure = RunResult { stdout: serde_json::json!({"success": false, "error": detail}).to_string(), exit_code: 1, stderr: String::new() };
+            let failure = RunResult {
+                stdout: serde_json::json!({"success": false, "error": detail}).to_string(),
+                exit_code: 1,
+                stderr: String::new(),
+            };
             let r = Arc::new(FakeRunner::new(vec![info(ME), failure]));
             let result = settled_login(&session(&r), &e.s).await;
             assert_eq!(result.is_some(), keep, "{detail}");
-            assert_eq!(e.s.known(), vec![(ME.to_string(), keep)], "snapshot availability: {detail}");
+            assert_eq!(
+                e.s.known(),
+                vec![(ME.to_string(), keep)],
+                "snapshot availability: {detail}"
+            );
         }
     }
 
     #[tokio::test]
     async fn switch_without_snapshot_needs_login() {
         let e = env(None, CHUNK_MAC);
-        e.ipatool_as(b"token-me", Some(b"c-me"));
+        e.ipatool_as(b"token-me", Some(b"cookie-me"));
         let r = Arc::new(FakeRunner::new(vec![]));
         let out = switch_to(&session(&r), &e.s, None, OTHER).await;
         assert!(!out.restored && out.kept && out.error.is_none());
         assert!(r.calls().is_empty(), "ipatool не звали");
+        assert_eq!(e.auth.state(), raw(b"token-me", Some(b"cookie-me")));
+    }
+
+    #[tokio::test]
+    async fn read_only_switch_preserves_dead_login_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("login-dead");
+        std::fs::write(&marker, b"").unwrap();
+        let r = Arc::new(FakeRunner::new(vec![]));
+        let s = session(&r).with_dead_marker(marker.clone());
+        let e = env(None, CHUNK_MAC);
+        let out = switch_to(&s, &e.s, None, OTHER).await;
+        assert!(!out.restored && out.kept);
+        assert!(
+            s.login_dead(),
+            "read-only snapshot lookup must not revive a dead login"
+        );
+        assert!(marker.exists());
+        assert!(r.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn non_current_forget_preserves_current_dead_login_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("login-dead");
+        std::fs::write(&marker, b"").unwrap();
+        let r = Arc::new(FakeRunner::new(vec![]));
+        let s = session(&r).with_dead_marker(marker.clone());
+        let e = env(None, CHUNK_MAC);
+        e.me_now_other_saved();
+        let sessions = e.s.clone();
+        s.exclusive(move || sessions.forget(OTHER))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(!e.has_blob(OTHER));
+        assert!(s.login_dead());
+        assert!(marker.exists());
+        assert!(r.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_apply_and_rollback_preserve_dead_login_marker_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("login-dead");
+        std::fs::write(&marker, b"").unwrap();
+        let e = env(None, CHUNK_MAC);
+        e.me_now_other_saved();
+        e.auth.fail_account.store(1, Ordering::SeqCst);
+        let r = Arc::new(FakeRunner::new(vec![]));
+        let s = session(&r).with_dead_marker(marker.clone());
+
+        let out = switch_to(&s, &e.s, Some(ME), OTHER).await;
+
+        assert!(!out.restored && out.kept);
         assert_eq!(e.auth.state(), raw(b"token-me", Some(b"c-me")));
+        assert!(s.login_dead());
+        assert!(marker.exists(), "failed apply and rollback revived dead ME");
+    }
+
+    #[tokio::test]
+    async fn stale_candidate_rollback_preserves_dead_login_marker_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("login-dead");
+        std::fs::write(&marker, b"").unwrap();
+        let e = env(None, CHUNK_MAC);
+        e.me_now_other_saved();
+        let r = Arc::new(FakeRunner::new(vec![info(OTHER), logged_out()]));
+        let s = session(&r).with_dead_marker(marker.clone());
+
+        let out = switch_to(&s, &e.s, Some(ME), OTHER).await;
+
+        assert!(!out.restored && out.kept);
+        assert_eq!(e.auth.state(), raw(b"token-me", Some(b"c-me")));
+        assert!(s.login_dead());
+        assert!(marker.exists(), "rollback to dead ME cleared its marker");
+    }
+
+    #[tokio::test]
+    async fn successful_live_replacement_clears_dead_login_marker_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("login-dead");
+        std::fs::write(&marker, b"").unwrap();
+        let e = env(None, CHUNK_MAC);
+        e.me_now_other_saved();
+        let r = Arc::new(FakeRunner::new(vec![info(OTHER), token_ok()]));
+        let s = session(&r).with_dead_marker(marker.clone());
+
+        let out = switch_to(&s, &e.s, Some(ME), OTHER).await;
+
+        assert!(out.restored && out.error.is_none());
+        assert_eq!(out.account.unwrap().email, OTHER);
+        assert!(!s.login_dead());
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn no_op_same_account_restore_preserves_dead_login_marker_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("login-dead");
+        std::fs::write(&marker, b"").unwrap();
+        let e = env(None, CHUNK_MAC);
+        e.ipatool_as(b"token-me", Some(b"c-me"));
+        let r = Arc::new(FakeRunner::new(vec![info(ME)]));
+        let s = session(&r).with_dead_marker(marker.clone());
+
+        let out = switch_to(&s, &e.s, Some(ME), ME).await;
+
+        assert!(out.restored);
+        assert!(s.login_dead());
+        assert!(marker.exists(), "no-op restore is not a record replacement");
+    }
+
+    #[tokio::test]
+    async fn late_replacement_clears_dead_marker_only_after_settled_live_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("login-dead");
+        std::fs::write(&marker, b"").unwrap();
+        let e = env(None, CHUNK_MAC);
+        e.me_now_other_saved();
+        *e.auth.write_hang.lock().unwrap() = Some(std::time::Duration::from_millis(200));
+        let r = Arc::new(FakeRunner::new(vec![info(OTHER), token_ok()]));
+        let s = session(&r)
+            .with_dead_marker(marker.clone())
+            .with_limits(fast_limits());
+
+        let out = switch_to(&s, &e.s, Some(ME), OTHER).await;
+        assert!(out.unsettled);
+        assert_eq!(out.error, Some(AppError::KeychainWaiting));
+        assert!(marker.exists(), "timeout return must not clear the marker");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            marker.exists(),
+            "late apply alone is not a confirmed live replacement"
+        );
+
+        let settled = settled_login(&s, &e.s).await;
+        assert_eq!(settled.unwrap().email, OTHER);
+        assert!(!s.login_dead());
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn snapshot_store_only_preserves_dead_login_marker_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("login-dead");
+        std::fs::write(&marker, b"").unwrap();
+        let e = env(None, CHUNK_MAC);
+        e.ipatool_as(b"token-me", Some(b"c-me"));
+        let r = Arc::new(FakeRunner::new(vec![]));
+        let s = session(&r).with_dead_marker(marker.clone());
+
+        save_current_hinted(&s, &e.s, ME, &|| {}).await.unwrap();
+
+        assert!(e.has_blob(ME));
+        assert!(s.login_dead());
+        assert!(marker.exists());
     }
 
     #[tokio::test]
@@ -1104,7 +2366,10 @@ mod tests {
         e.store.fail_sets.store(true, Ordering::SeqCst);
         let r = Arc::new(FakeRunner::new(vec![]));
         let out = switch_to(&session(&r), &e.s, Some(ME), OTHER).await;
-        assert_eq!((out.restored, out.kept, out.error), (false, true, Some(AppError::SaveSessionFailed)));
+        assert_eq!(
+            (out.restored, out.kept, out.error),
+            (false, true, Some(AppError::SaveSessionFailed))
+        );
         assert_eq!(e.auth.state(), raw(b"token-me", Some(b"c-me")));
         assert!(e.has_blob(OTHER), "снимок OTHER на месте");
         assert!(r.calls().is_empty());
@@ -1129,7 +2394,11 @@ mod tests {
         let r = Arc::new(FakeRunner::new(vec![]));
         let out = switch_to(&session(&r), &e.s, Some(ME), OTHER).await;
         assert!(!out.restored && out.kept);
-        assert_eq!(e.auth.state(), raw(b"token-me", Some(b"c-me")), "запись account уже была — откатили");
+        assert_eq!(
+            e.auth.state(),
+            raw(b"token-me", Some(b"c-me")),
+            "запись account уже была — откатили"
+        );
     }
 
     #[tokio::test]
@@ -1140,7 +2409,13 @@ mod tests {
         let r = Arc::new(FakeRunner::new(vec![]));
         let out = switch_to(&session(&r), &e.s, Some(ME), OTHER).await;
         assert!(!out.restored && !out.kept);
-        assert_eq!(e.auth.state(), Raw { account: None, cookies: None });
+        assert_eq!(
+            e.auth.state(),
+            Raw {
+                account: None,
+                cookies: None
+            }
+        );
     }
 
     #[tokio::test]
@@ -1152,7 +2427,10 @@ mod tests {
         assert!(!out.restored && out.kept);
         assert_eq!(e.auth.state(), raw(b"token-me", Some(b"c-me")));
         assert!(!e.has_blob(OTHER), "чужой снимок убран");
-        assert!(e.s.known().contains(&(OTHER.to_string(), false)), "адрес остался «нужен вход»");
+        assert!(
+            e.s.known().contains(&(OTHER.to_string(), false)),
+            "адрес остался «нужен вход»"
+        );
     }
 
     #[tokio::test]
@@ -1168,7 +2446,11 @@ mod tests {
         let e = env(None, CHUNK_MAC);
         e.me_now_other_saved();
         let r = Arc::new(FakeRunner::new(vec![logged_out()]));
-        assert!(!switch_to(&session(&r), &e.s, Some(ME), OTHER).await.restored);
+        assert!(
+            !switch_to(&session(&r), &e.s, Some(ME), OTHER)
+                .await
+                .restored
+        );
         assert_eq!(e.auth.state(), raw(b"token-me", Some(b"c-me")));
     }
 
@@ -1176,7 +2458,13 @@ mod tests {
     async fn network_error_on_token_check_keeps_restore() {
         let e = env(None, CHUNK_MAC);
         e.me_now_other_saved();
-        let r = Arc::new(FakeRunner::new(vec![info(OTHER), busy(), busy(), busy(), busy()]));
+        let r = Arc::new(FakeRunner::new(vec![
+            info(OTHER),
+            busy(),
+            busy(),
+            busy(),
+            busy(),
+        ]));
         let out = switch_to(&session(&r), &e.s, Some(ME), OTHER).await;
         assert!(out.restored);
         assert_eq!(e.auth.state(), raw(b"token-other", Some(b"c-other")));
@@ -1198,21 +2486,44 @@ mod tests {
         let r = Arc::new(FakeRunner::new(vec![]));
         let e = env(None, CHUNK_MAC);
         e.ipatool_as(b"token-me", None);
-        assert_eq!(prepare_login(&session(&r), &e.s, Some(ME), OTHER, false, &|| {}).await, Ok(()));
+        assert_eq!(
+            prepare_login(&session(&r), &e.s, Some(ME), OTHER, false, &|| {}).await,
+            Ok(())
+        );
         assert!(e.has_blob(ME));
         // сохранить не вышло: в другой Apple ID — отказ, в тот же — можно
         let e = env(None, CHUNK_MAC);
         e.ipatool_as(b"token-me", None);
         e.store.fail_sets.store(true, Ordering::SeqCst);
-        assert_eq!(prepare_login(&session(&r), &e.s, Some(ME), OTHER, false, &|| {}).await, Err(AppError::SaveSessionFailed));
-        assert_eq!(prepare_login(&session(&r), &e.s, Some(ME), "ME@example.com", false, &|| {}).await, Ok(()));
+        assert_eq!(
+            prepare_login(&session(&r), &e.s, Some(ME), OTHER, false, &|| {}).await,
+            Err(AppError::SaveSessionFailed)
+        );
+        assert_eq!(
+            prepare_login(
+                &session(&r),
+                &e.s,
+                Some(ME),
+                "ME@example.com",
+                false,
+                &|| {}
+            )
+            .await,
+            Ok(())
+        );
         // «Войти без сохранения»: ничего не пишем, прежний — «нужен вход»
-        e.s.remember(ME);
-        assert_eq!(prepare_login(&session(&r), &e.s, Some(ME), OTHER, true, &|| {}).await, Ok(()));
+        e.s.remember(ME).unwrap();
+        assert_eq!(
+            prepare_login(&session(&r), &e.s, Some(ME), OTHER, true, &|| {}).await,
+            Ok(())
+        );
         assert_eq!(e.s.known(), vec![(ME.to_string(), false)]);
         // у ipatool нет входа: сохранять нечего, не тупик
         let e = env(None, CHUNK_MAC);
-        assert_eq!(prepare_login(&session(&r), &e.s, Some(ME), OTHER, false, &|| {}).await, Ok(()));
+        assert_eq!(
+            prepare_login(&session(&r), &e.s, Some(ME), OTHER, false, &|| {}).await,
+            Ok(())
+        );
         assert!(r.calls().is_empty());
     }
 
@@ -1225,13 +2536,23 @@ mod tests {
         std::fs::write(&marker, b"").unwrap();
         let r = Arc::new(FakeRunner::new(vec![]));
         let s = session(&r).with_dead_marker(marker);
-        assert!(s.login_dead(), "отметка на диске = вход мёртв с самого старта");
+        assert!(
+            s.login_dead(),
+            "отметка на диске = вход мёртв с самого старта"
+        );
         let e = env(None, CHUNK_MAC);
         e.ipatool_as(b"dead-2.7-token", None);
-        e.s.remember(ME);
-        assert_eq!(prepare_login(&s, &e.s, Some(ME), OTHER, false, &|| {}).await, Ok(()));
+        e.s.remember(ME).unwrap();
+        assert_eq!(
+            prepare_login(&s, &e.s, Some(ME), OTHER, false, &|| {}).await,
+            Ok(())
+        );
         assert!(!e.has_blob(ME), "мёртвый вход не снимается");
-        assert_eq!(e.s.known(), vec![(ME.to_string(), false)], "адрес честно «нужен вход»");
+        assert_eq!(
+            e.s.known(),
+            vec![(ME.to_string(), false)],
+            "адрес честно «нужен вход»"
+        );
         assert!(r.calls().is_empty(), "к Apple не ходили");
     }
 
@@ -1243,20 +2564,33 @@ mod tests {
         e.ipatool_as(b"token-me", None);
         *e.auth.read_hang.lock().unwrap() = Some(std::time::Duration::from_millis(400));
         let t = std::time::Instant::now();
-        assert_eq!(prepare_login(&s, &e.s, Some(ME), OTHER, false, &|| {}).await, Err(AppError::KeychainWaiting));
-        assert!(t.elapsed() < std::time::Duration::from_millis(350), "не ждём окно бесконечно");
-        // замок отпущен сразу: ipatool идёт, а поздний ответ связки ключей ничего не запишет
+        assert_eq!(
+            prepare_login(&s, &e.s, Some(ME), OTHER, false, &|| {}).await,
+            Err(AppError::KeychainWaiting)
+        );
+        assert!(
+            t.elapsed() < std::time::Duration::from_millis(350),
+            "не ждём окно бесконечно"
+        );
+        // Отмена кооперативная: ipatool ждёт фактического конца blocking-чтения,
+        // а поздний ответ связки ключей уже ничего не публикует.
         assert!(s.info().await.unwrap().is_some());
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(!e.has_blob(ME), "отменённый снимок не записан");
-        assert_eq!(prepare_login(&s, &e.s, Some(ME), OTHER, true, &|| {}).await, Ok(()));
+        assert_eq!(
+            prepare_login(&s, &e.s, Some(ME), OTHER, true, &|| {}).await,
+            Ok(())
+        );
     }
 
     /// Окно macOS ответили не сразу: подсказка приходит, пока ждём, а снимок всё равно сохраняется.
     #[tokio::test]
     async fn slow_keychain_gets_a_hint_not_a_failure() {
         let r = Arc::new(FakeRunner::new(vec![]));
-        let s = session(&r).with_limits(crate::ipatool::session::Limits { keychain_run: std::time::Duration::from_secs(5), ..fast_limits() });
+        let s = session(&r).with_limits(crate::ipatool::session::Limits {
+            keychain_run: std::time::Duration::from_secs(5),
+            ..fast_limits()
+        });
         let e = env(None, CHUNK_MAC);
         e.ipatool_as(b"token-me", None);
         *e.auth.read_hang.lock().unwrap() = Some(std::time::Duration::from_millis(200));
@@ -1264,7 +2598,10 @@ mod tests {
         let hint = || {
             hinted.fetch_add(1, Ordering::SeqCst);
         };
-        assert_eq!(prepare_login(&s, &e.s, Some(ME), OTHER, false, &hint).await, Ok(()));
+        assert_eq!(
+            prepare_login(&s, &e.s, Some(ME), OTHER, false, &hint).await,
+            Ok(())
+        );
         assert_eq!(hinted.load(Ordering::SeqCst), 1, "одна подсказка");
         assert!(e.has_blob(ME));
     }
@@ -1274,7 +2611,7 @@ mod tests {
         let e = env(None, CHUNK_MAC);
         e.me_now_other_saved();
         e.store.fail_sets.store(true, Ordering::SeqCst);
-        e.s.remember(ME);
+        e.s.remember(ME).unwrap();
         let r = Arc::new(FakeRunner::new(vec![info(OTHER), token_ok()]));
         let out = switch_to_with(&session(&r), &e.s, Some(ME), OTHER, true, &|| {}).await;
         assert!(out.restored && out.error.is_none());
@@ -1305,7 +2642,10 @@ mod tests {
         assert_eq!(out.error, Some(AppError::KeychainWaiting));
         assert!(!out.save_failed, "сохранить вышло, повисла запись снимка");
         assert!(out.unsettled, "вход ipatool ещё может смениться");
-        assert!(hinted.load(Ordering::SeqCst) >= 1, "подсказка про окно macOS");
+        assert!(
+            hinted.load(Ordering::SeqCst) >= 1,
+            "подсказка про окно macOS"
+        );
         // запись доделалась в фоне: ipatool уже во входе OTHER, а следующий запуск ждал её
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert_eq!(e.auth.state().account, Some(b"token-other".to_vec()));
@@ -1315,14 +2655,33 @@ mod tests {
     #[tokio::test]
     async fn late_login_is_taken_only_if_alive() {
         let e = env(None, CHUNK_MAC);
-        e.s.remember(OTHER);
+        e.s.remember(OTHER).unwrap();
         let r = Arc::new(FakeRunner::new(vec![info(OTHER), token_ok()]));
-        assert_eq!(settled_login(&session(&r), &e.s).await.map(|a| a.email), Some(OTHER.to_string()));
+        assert_eq!(
+            settled_login(&session(&r), &e.s).await.map(|a| a.email),
+            Some(OTHER.to_string())
+        );
         let r = Arc::new(FakeRunner::new(vec![info(OTHER), logged_out()]));
-        assert_eq!(settled_login(&session(&r), &e.s).await, None, "запись есть, вход мёртв");
-        assert!(e.s.known().contains(&(OTHER.to_string(), false)), "«нужен вход»");
-        let r = Arc::new(FakeRunner::new(vec![info(OTHER), busy(), busy(), busy(), busy()]));
-        assert!(settled_login(&session(&r), &e.s).await.is_some(), "сеть — вход оставляем, как в switch_to");
+        assert_eq!(
+            settled_login(&session(&r), &e.s).await,
+            None,
+            "запись есть, вход мёртв"
+        );
+        assert!(
+            e.s.known().contains(&(OTHER.to_string(), false)),
+            "«нужен вход»"
+        );
+        let r = Arc::new(FakeRunner::new(vec![
+            info(OTHER),
+            busy(),
+            busy(),
+            busy(),
+            busy(),
+        ]));
+        assert!(
+            settled_login(&session(&r), &e.s).await.is_some(),
+            "сеть — вход оставляем, как в switch_to"
+        );
         let r = Arc::new(FakeRunner::new(vec![logged_out()]));
         assert_eq!(settled_login(&session(&r), &e.s).await, None);
     }
@@ -1334,7 +2693,10 @@ mod tests {
         let r = Arc::new(FakeRunner::new(vec![info(ME)]));
         let out = switch_to(&session(&r), &e.s, Some("ME@example.com"), ME).await;
         assert!(out.restored);
-        assert!(e.store.items.lock().unwrap().is_empty(), "снимков не трогали");
+        assert!(
+            e.store.items.lock().unwrap().is_empty(),
+            "снимков не трогали"
+        );
         assert_eq!(r.calls().len(), 1);
     }
 }

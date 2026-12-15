@@ -1,9 +1,9 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { asUiError, call, go, refreshSidebar, register, safe, state, targetPhone, type Job } from "../app";
+import { asUiError, call, go, go_if_current, navigationToken, register, safe, setAccount, state, targetPhone, type Job, type NavigationToken } from "../app";
 import { h, ipadIcon, phoneIcon } from "../dom";
 import { staysOnRefusal } from "../copies";
 import { accountBlock, canProceed, chooserNote, jobView, waitLeft, otherIdText, phoneView, sameFromMatch, showSkip, errorText } from "../labels";
-import type { AccountMatchDto, PhoneDto, SwitchDto } from "../types";
+import type { AccountMatchDto, PhoneAccountDto, PhoneDto, SwitchDto } from "../types";
 import { appIcon } from "./choose";
 
 /** «Apple Devices» в Microsoft Store. Та же ссылка разрешена в capabilities/default.json. */
@@ -36,6 +36,8 @@ export async function retryJob(id: number): Promise<void> {
 /** «Повторить» из строки задания: сразу «В очереди», а если сам вызов не прошёл — строка
  * возвращается к ошибке с её текстом, а не висит «В очереди» навсегда. */
 export async function retryJobVisible(j: Job, render: () => void): Promise<void> {
+  // A detached button from a replaced account mount must not revive its captured Job object.
+  if (state.jobs.get(j.track_id) !== j) return;
   const prev = j.state;
   j.state = { kind: "queued" };
   render();
@@ -172,27 +174,41 @@ export function appleIdQuestion(onAnswer: () => void): { el: HTMLElement; render
       attrs: { type: "button", "aria-pressed": state.sameAppleId === false ? "true" : "false" },
       on: { click: () => answer(false) },
     });
-    const other = state.sameAppleId === false ? h("p", { text: otherIdText(state.run?.email ?? state.account?.email ?? null) }) : null;
+    const other = state.sameAppleId === false ? h("p", { text: otherIdText() }) : null;
     el.replaceChildren(h("b", { text: "На этом iPhone вход в тот же Apple ID?" }), h("div", { class: "opts" }, yes, no), ...(other ? [other] : []));
   }
   render();
   return { el, render };
 }
 
-/** Проверить Apple ID телефона `udid` и запомнить итог. Сбой — `unknown` (прежний вопрос). */
-export async function checkAccount(udid: string): Promise<AccountMatchDto> {
-  let m: AccountMatchDto = { kind: "unknown" };
+/** Нормализованный Apple ID, с которым связан ответ `phone_account`. */
+function checkedFor(): string {
+  return state.account?.email.trim().toLowerCase() ?? "";
+}
+
+function currentMatch(udid: string, account: string): AccountMatchDto | null {
+  const found = state.accountMatch;
+  if (found?.udid !== udid || !("checked_for" in found.m) || found.m.checked_for !== account) return null;
+  return found.m;
+}
+
+/** Проверить Apple ID телефона `udid` и запомнить итог только для неизменных UDID/аккаунта. */
+export async function checkAccount(udid: string): Promise<PhoneAccountDto | null> {
+  const account = checkedFor();
+  let m: PhoneAccountDto = { kind: "unknown", checked_for: account };
   try {
-    m = await call<AccountMatchDto>("phone_account", { udid });
+    m = await call<PhoneAccountDto>("phone_account", { udid });
   } catch {
-    // прочитать не вышло: спросим человека
+    // прочитать не вышло: спросим человека, если всё ещё тот же телефон и вход
   }
+  if (targetPhone()?.udid !== udid || checkedFor() !== account || m.checked_for !== account) return null;
   state.accountMatch = { udid, m };
+  state.sameAppleId = sameFromMatch(m);
   return m;
 }
 
 /** «Войти в Apple ID этого iPhone»: выход, ждущие задания убраны, вход с подставленным адресом. */
-async function switchAccount(onRefused: (text: string) => void): Promise<void> {
+async function switchAccount(onRefused: (text: string) => void, mounted: NavigationToken): Promise<void> {
   let res: SwitchDto = { prefill: null, dropped: [] };
   try {
     res = await call<SwitchDto>("switch_account");
@@ -205,39 +221,31 @@ async function switchAccount(onRefused: (text: string) => void): Promise<void> {
     }
     // выйти не вышло — всё равно даём войти заново
   }
-  // только то, что Rust действительно убрал: задание, уже взятое очередью, остаётся на виду
-  for (const id of res.dropped) state.jobs.delete(id);
-  const prefill = res.prefill;
-  state.run = null;
-  state.account = null;
-  state.choice = null;
-  state.versions = new Map();
-  state.accountMatch = null;
-  state.sameAppleId = null;
-  state.loginPrefill = prefill;
+  setAccount(null, res.dropped);
+  state.loginPrefill = res.prefill;
   state.switchedAccount = true;
   state.withPhone = true;
-  refreshSidebar();
-  go("login");
+  go_if_current(mounted, "login");
 }
 
 /** Блок про Apple ID на шаге iPhone: по итогу `phone_account` — ничего, предупреждение или вопрос. */
-function accountBox(onChange: () => void): { el: HTMLElement; render(): void; check(): void } {
+function accountBox(onChange: () => void, mounted: NavigationToken): { el: HTMLElement; render(): void; check(): void } {
   const el = h("div", { attrs: { "aria-live": "polite" } });
   const question = appleIdQuestion(onChange);
-  let pending: string | null = null;
+  let pending: { udid: string; account: string } | null = null;
   /** Отказ «Войти в Apple ID этого iPhone» (идёт скачивание). */
   let refusal: string | null = null;
 
   function render() {
     const t = targetPhone();
-    const known = t && state.accountMatch?.udid === t.udid ? state.accountMatch.m : null;
-    // телефон выбран, итог ещё не пришёл — без мелькания вопроса
-    if (t && !known && pending === t.udid) {
+    const account = checkedFor();
+    const known = t ? currentMatch(t.udid, account) : null;
+    // Телефон выбран, итог этого аккаунта ещё не пришёл — без мелькания вопроса.
+    if (t && !known && pending?.udid === t.udid && pending.account === account) {
       el.replaceChildren();
       return;
     }
-    const b = accountBlock(known, state.account?.email ?? null);
+    const b = accountBlock(known);
     if (b.kind === "none") {
       el.replaceChildren();
     } else if (b.kind === "question") {
@@ -266,32 +274,33 @@ function accountBox(onChange: () => void): { el: HTMLElement; render(): void; ch
             await switchAccount((text) => {
               refusal = text;
               render();
-            });
+            }, mounted);
           }),
         },
       });
-      const other = state.sameAppleId === false ? h("p", { text: otherIdText(state.account?.email ?? null) }) : null;
+      const other = state.sameAppleId === false ? h("p", { text: otherIdText() }) : null;
       const why = refusal ? h("p", { class: "error", attrs: { role: "alert" }, text: refusal }) : null;
       el.replaceChildren(h("div", { class: "question" }, h("b", { text: b.text }), h("div", { class: "opts" }, login, mine), ...(other ? [other] : []), ...(why ? [why] : [])));
     }
   }
 
-  /** Новый выбранный телефон — новая проверка. Тот же — прошлый итог и ответ остаются. */
+  /** Новый телефон или Apple ID — новая проверка. Тот же — прошлый итог и ответ остаются. */
   function check() {
     const t = targetPhone();
-    if (!t || !state.account || state.accountMatch?.udid === t.udid || pending === t.udid) {
+    const account = checkedFor();
+    const known = t ? currentMatch(t.udid, account) : null;
+    if (!t || !state.account || known || (pending?.udid === t.udid && pending.account === account)) {
       render();
       return;
     }
     const udid = t.udid;
-    pending = udid;
+    pending = { udid, account };
     state.sameAppleId = null;
     render();
     onChange();
     void checkAccount(udid).then((m) => {
-      if (pending === udid) pending = null;
-      if (targetPhone()?.udid !== udid) return;
-      state.sameAppleId = sameFromMatch(m);
+      if (pending?.udid === udid && pending.account === account) pending = null;
+      if (!m || targetPhone()?.udid !== udid || checkedFor() !== account) return;
       render();
       onChange();
     });
@@ -301,6 +310,7 @@ function accountBox(onChange: () => void): { el: HTMLElement; render(): void; ch
 }
 
 register("phone", () => {
+  const mounted = navigationToken();
   const nextBtn = h("button", {
     class: "btn",
     text: "Дальше",
@@ -329,7 +339,7 @@ register("phone", () => {
 
   const status = phoneStatus(() => renderNext());
 
-  const account = accountBox(() => renderNext());
+  const account = accountBox(() => renderNext(), mounted);
 
   function renderNext() {
     nextBtn.disabled = !canProceed(state.phones, state.sameAppleId);

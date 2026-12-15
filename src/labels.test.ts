@@ -56,29 +56,23 @@ describe("isFinished", () => {
 });
 
 describe("doneText", () => {
-  const email = "friend@users.noreply.github.com";
   it("same Apple ID: just installed", () => {
-    expect(doneText({ kind: "installed" }, null, true, email)).toBe("Установлено");
+    expect(doneText({ kind: "installed" }, null, true)).toBe("Установлено");
   });
-  it("other Apple ID: says which ID to sign in to", () => {
-    expect(doneText({ kind: "installed" }, null, false, email)).toBe(`Установлено. Если iPhone просит чужой Apple ID, отмените запрос.`);
-  });
-  it("other Apple ID without a known email", () => {
-    expect(doneText({ kind: "installed" }, null, false, null)).toBe(
-      "Установлено. Если iPhone просит чужой Apple ID, отмените запрос.",
-    );
+  it("other Apple ID: asks to cancel prompt", () => {
+    expect(doneText({ kind: "installed" }, null, false)).toBe("Установлено. Если iPhone просит чужой Apple ID, отмените запрос.");
   });
   it("saved copy keeps its version", () => {
-    expect(doneText({ kind: "installed" }, "9.1", false, email)).toBe(
-      `Поставлена сохранённая копия 9.1. Если iPhone просит чужой Apple ID, отмените запрос.`,
+    expect(doneText({ kind: "installed" }, "9.1", false)).toBe(
+      "Поставлена сохранённая копия 9.1. Если iPhone просит чужой Apple ID, отмените запрос.",
     );
   });
   it("Apple ID not answered yet: neutral «Установлено», no hint", () => {
-    expect(doneText({ kind: "installed" }, null, null, email)).toBe("Установлено");
+    expect(doneText({ kind: "installed" }, null, null)).toBe("Установлено");
   });
   it("not finished or failed falls back to the job label", () => {
-    expect(doneText({ kind: "failed", error: err, saved: false }, null, false, email)).toBe(err.text);
-    expect(doneText({ kind: "queued" }, null, true, email)).toBe("В очереди");
+    expect(doneText({ kind: "failed", error: err, saved: false }, null, false)).toBe(err.text);
+    expect(doneText({ kind: "queued" }, null, true)).toBe("В очереди");
   });
 });
 
@@ -122,12 +116,9 @@ describe("chooserNote", () => {
 });
 
 describe("otherIdText", () => {
-  it("with the email and without it, no stray space before the comma", () => {
-    expect(otherIdText("friend@users.noreply.github.com")).toBe(
-      "Можно перенести копию на этот iPhone. Если при запуске он запросит пароль или код покупателя, отмените запрос.",
-    );
-    const t = otherIdText(null);
-    expect(t).toContain("отмените запрос.");
+  it("no stray space before the comma", () => {
+    const t = otherIdText();
+    expect(t).toBe("Можно перенести копию на этот iPhone. Если при запуске он запросит пароль или код покупателя, отмените запрос.");
     expect(t).not.toContain(" ,");
   });
 });
@@ -173,21 +164,17 @@ describe("askAppleIdOnDone", () => {
 
 describe("accountBlock", () => {
   it("same Apple ID: no question", () => {
-    expect(accountBlock({ kind: "same" }, "me@example.com")).toEqual({ kind: "none" });
+    expect(accountBlock({ kind: "same" })).toEqual({ kind: "none" });
   });
-  it("different: warning with masked phone account and the program account", () => {
-    expect(accountBlock({ kind: "different", phone_masked: "ow***@example.com" }, "me@example.com")).toEqual({
-      kind: "different",
-      text: "Среди приложений на телефоне есть покупки с ow***@example.com. Можно продолжить перенос с текущим аккаунтом AppRestore.",
-    });
-    expect(accountBlock({ kind: "different", phone_masked: "ow***@example.com" }, null)).toEqual({
+  it("different: warning with masked phone account", () => {
+    expect(accountBlock({ kind: "different", phone_masked: "ow***@example.com" })).toEqual({
       kind: "different",
       text: "Среди приложений на телефоне есть покупки с ow***@example.com. Можно продолжить перенос с текущим аккаунтом AppRestore.",
     });
   });
   it("unknown or not checked yet: the old question", () => {
-    expect(accountBlock({ kind: "unknown" }, "me@example.com")).toEqual({ kind: "question" });
-    expect(accountBlock(null, "me@example.com")).toEqual({ kind: "question" });
+    expect(accountBlock({ kind: "unknown" })).toEqual({ kind: "question" });
+    expect(accountBlock(null)).toEqual({ kind: "question" });
   });
 });
 
@@ -275,6 +262,6 @@ describe("«Только скачать»", () => {
     expect(isFinished({ kind: "saved" }, true)).toBe(true);
     expect(isFinished({ kind: "saved" })).toBe(false);
     expect(isFinished({ kind: "downloading", bytes: 1 }, true)).toBe(false);
-    expect(doneText({ kind: "saved" }, null, false, "friend@users.noreply.github.com", true)).toBe("Сохранено");
+    expect(doneText({ kind: "saved" }, null, false, true)).toBe("Сохранено");
   });
 });
