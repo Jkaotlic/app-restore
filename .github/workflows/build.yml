@@ -127,6 +127,7 @@ jobs:
       - name: Verify artifact digest and publish macOS release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.macos.outputs.version }}
           EXPECTED_SHA: ${{ needs.macos.outputs.sha256 }}
         run: |
@@ -135,20 +136,20 @@ jobs:
           DMG="dist/Vernut-prilozheniya_${VERSION}_macOS_universal.dmg"
           echo "${EXPECTED_SHA}  ${DMG}" | shasum -a 256 -c -
           status=0
-          gh release view "$tag" --json isDraft > "$RUNNER_TEMP/release.json" 2> "$RUNNER_TEMP/release.err" || status=$?
+          gh release view "$tag" -R "$GH_REPO" --json isDraft > "$RUNNER_TEMP/release.json" 2> "$RUNNER_TEMP/release.err" || status=$?
           if [[ "$status" -eq 0 ]]; then
             if jq -e '.isDraft == false' "$RUNNER_TEMP/release.json" >/dev/null; then
               echo "$tag already published — refusing to overwrite assets"
               exit 0
             fi
           elif grep -qi "release not found\|Not Found\|404" "$RUNNER_TEMP/release.err"; then
-            gh release create "$tag" --verify-tag --draft --title "$tag" --generate-notes
+            gh release create "$tag" -R "$GH_REPO" --verify-tag --draft --title "$tag" --generate-notes
           else
             cat "$RUNNER_TEMP/release.err" >&2
             exit "$status"
           fi
-          gh release upload "$tag" "$DMG" --clobber
-          gh release edit "$tag" --draft=false
+          gh release upload "$tag" "$DMG" -R "$GH_REPO" --clobber
+          gh release edit "$tag" -R "$GH_REPO" --draft=false
 
   # Windows build is a compile/bundle check only until majd/ipatool#637 is fixed; never released
   windows:
