@@ -84,10 +84,25 @@ describe("history page script", () => {
     expect(api.extractApps({ purchases: [], nextBatchId: "" })).toEqual({ items: [], next: null });
   });
 
-  it("tolerates odd plis", () => {
+  it("tolerates odd plis and falls back to pli.title", () => {
     const api = load();
-    const json = { purchases: [null, { plis: [null, { lineItemType: "IOSApp" }, { lineItemType: "IOSApp", adamId: 1234567, localizedContent: null }] }] };
-    expect(api.extractApps(json)!.items).toEqual([{ adamId: "1234567", name: "", type: "IOSApp", date: null }]);
+    const json = {
+      purchases: [
+        null,
+        {
+          plis: [
+            null,
+            { lineItemType: "IOSApp" },
+            { lineItemType: "IOSApp", adamId: 1234567, localizedContent: null },
+            { lineItemType: "IOSApp", adamId: 417281773, title: "Авито", localizedContent: { nameForDisplay: "  " } },
+          ],
+        },
+      ],
+    };
+    expect(api.extractApps(json)!.items).toEqual([
+      { adamId: "1234567", name: "", type: "IOSApp", date: null },
+      { adamId: "417281773", name: "Авито", type: "IOSApp", date: null },
+    ]);
   });
 
   it("builds the next request preserving fields and falling back to query.dsids", () => {
@@ -147,7 +162,7 @@ describe("history page script", () => {
     const api = load();
     expect(api.bannerText(0, "wait")).toBe("Войдите и пролистайте список покупок вниз до конца — так подгрузятся все приложения. Найдено: 0");
     expect(api.bannerText(312, "wait")).toBe("Войдите и пролистайте список покупок вниз до конца — так подгрузятся все приложения. Найдено: 312");
-    expect(api.bannerText(1222, "done")).toBe("Готово, найдено 1222. Закройте окно, чтобы вернуться к списку.");
+    expect(api.bannerText(1222, "done")).toBe("Готово, найдено 1222. Если нужного нет — введите его название в поиск на этой странице, затем закройте окно.");
     expect(api.bannerText(5, "error")).toBe("Дальше история не загрузилась, найдено 5. Возвращаемся в программу…");
   });
 
@@ -281,5 +296,27 @@ describe("history page script", () => {
     await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(3));
     expect(invoke.mock.calls[2][1]).toMatchObject({ items: [{ adamId: "2000001" }], done: true, error: null });
     expect(String(made[0].textContent)).toContain("Готово, найдено 15");
+  });
+
+  it("captures manual in-page Apple search after initial crawl finishes", async () => {
+    const invoke = vi.fn().mockResolvedValue(undefined);
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json(page(["1234567"], null)))
+      .mockResolvedValueOnce(Response.json(page(["417281773"], null)));
+    const root = {
+      location: { hostname: "reportaproblem.apple.com" },
+      fetch,
+      document: {},
+      addEventListener: () => {},
+      __TAURI_INTERNALS__: { invoke },
+      get top() { return this; },
+    };
+    new Function("globalThis", "setInterval", script)(root, () => {});
+    await (root.fetch as typeof fetch)("/api/purchase/search", { method: "POST", body: JSON.stringify({ dsids: ["1"] }) });
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(1));
+
+    await (root.fetch as typeof fetch)("/api/purchase/search", { method: "POST", body: JSON.stringify({ dsids: ["1"], searchTerm: "авито" }) });
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+    expect(invoke.mock.calls[1][1]).toMatchObject({ items: [{ adamId: "417281773" }], done: true, error: null });
   });
 });

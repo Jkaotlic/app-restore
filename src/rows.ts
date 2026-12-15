@@ -104,6 +104,8 @@ export const BRAND_FILTERS: BrandFilter[] = [
   { key: "rshb", label: "РСХБ", terms: ["рсхб", "россельхозбанк", "rshb"] },
   { key: "mts", label: "МТС", terms: ["мтс", "mts"] },
   { key: "vk", label: "VK / Mail", terms: ["vk", "вк", "mail", "одноклассники", "юла"] },
+  { key: "avito", label: "Авито", terms: ["авито", "avito"] },
+  { key: "zvuk", label: "Звук", terms: ["звук", "сберзвук", "zvuk", "sberzvuk", "zvooq"] },
 ];
 
 function brandTermsForQuery(query: string): string[] {
@@ -134,6 +136,10 @@ export function searchId(query: string): string | null {
   const number = /^(?:id)?([1-9]\d{5,11})$/i.exec(term);
   if (number) return number[1];
   return /^(?:(?:https?|itms-appss?):\/\/)?(?:apps|itunes)\.apple\.com\/(?:[a-z]{2}\/)?app\/(?:[^/?#]+\/)?id([1-9]\d{5,11})\/?(?:[?#].*)?$/i.exec(term)?.[1] ?? null;
+}
+
+export function isRawAppId(query: string): boolean {
+  return /^(?:id)?([1-9]\d{5,11})$/i.test(query.trim());
 }
 
 export function looksLikeLink(query: string): boolean {

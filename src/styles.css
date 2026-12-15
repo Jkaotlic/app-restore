@@ -1660,7 +1660,7 @@ label.app {
 .filter-pill:focus-visible, .brand-chip:focus-visible { outline: 2px solid var(--go); outline-offset: 1px; }
 .brand-chips { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .search-add-btn { white-space: nowrap; }
-.find-cards { display: grid; gap: 12px; }
+.find-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 12px; }
 .find-card {
   display: flex;
   flex-direction: column;

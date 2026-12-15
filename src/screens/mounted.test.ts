@@ -1143,4 +1143,56 @@ describe("on-demand checks, disguised search, and simplified choose UI", () => {
     expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "lookup_icon")).toEqual([]);
     expect(visibleAppNames()).toContain("My Disguised Clone");
   });
+
+  it("shows Проверь ID button and empty-state CTA for unknown numeric App ID", async () => {
+    standardBackend((cmd, args) => {
+      if (cmd === "links_in_text") return [417281773];
+      if (cmd === "add_by_link") return { ...appRow(417281773, `Авито (${args?.link})`), source: "link" };
+      return undefined;
+    });
+    await mount("choose");
+    const search = document.querySelector<HTMLInputElement>('input[type="search"]')!;
+    search.value = "417281773";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    await flush();
+
+    const searchAddBtn = document.querySelector<HTMLButtonElement>(".search-add-btn")!;
+    expect(searchAddBtn.hidden).toBe(false);
+    expect(searchAddBtn.textContent).toBe("Проверить ID");
+
+    const emptyCheckBtn = button("Проверить ID 417281773 в моём Apple ID");
+    emptyCheckBtn.click();
+    await flush();
+
+    expect(invokeMock.mock.calls.some(([cmd, a]) => cmd === "add_by_link" && (a as { link?: string })?.link === "417281773")).toBe(true);
+    expect(visibleAppNames()).toContain("Авито (417281773)");
+  });
+
+  it("imports Apple Privacy CSV/ZIP into history and persists across state.history", async () => {
+    const imported = { ...appRow(417281773, "Авито"), source: "history" as const, purchased_at: "2022-04-14" };
+    let emptyCall = false;
+    standardBackend((cmd) => {
+      if (cmd === "pick_privacy_history") {
+        return emptyCall ? { rows: [], found: 0, added: 0 } : { rows: [imported], found: 1, added: 1 };
+      }
+      return undefined;
+    });
+    await mount("choose");
+    button("Где ещё искать?").click();
+
+    emptyCall = true;
+    button("Выбрать CSV или ZIP").click();
+    await flush();
+    expect(document.body.textContent).toContain("В выбранном файле не нашлось приложений iPhone");
+
+    emptyCall = false;
+    button("Выбрать CSV или ZIP").click();
+    await flush();
+
+    expect(state.history?.rows.map((r) => r.track_id)).toContain(417281773);
+    expect(document.querySelector('[data-chip="history"] .n')?.textContent).toBe("1");
+    button("К поиску").click();
+    document.querySelector<HTMLButtonElement>('[data-chip="history"]')!.click();
+    expect(visibleAppNames()).toContain("Авито");
+  });
 });

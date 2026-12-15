@@ -15,6 +15,7 @@ mod lookup;
 mod owned_cache;
 mod passphrase;
 mod pending_jobs;
+mod privacy_import;
 mod queue;
 mod releases;
 mod removed_catalog;
@@ -116,6 +117,7 @@ pub fn run() {
             commands::forget_account,
             commands::all_copies,
             commands::pick_ipa,
+            commands::pick_privacy_history,
             commands::install_copy,
             commands::copy_account_match,
             commands::set_source_phone,

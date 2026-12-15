@@ -57,7 +57,7 @@ class Source:
 
 
 DEFAULT_LISTS = (
-    Source("kda2495/IPA_Downloader", "c137feeb43b46e01db79d001f9d52da3c85774ed", "Files/AppsList.txt"),
+    Source("kda2495/IPA_Downloader", "b9dd4f2a17bce750f4060151aad022d05667a79e", "Files/AppsList.txt"),
     Source("pdx15/ipatool-webGUI", "ab0409f246543afdb5cd0561eda3129250c57432", "resources/Apps_ID_List.txt"),
 )
 

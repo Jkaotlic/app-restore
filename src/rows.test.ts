@@ -20,6 +20,7 @@ import {
   idsToCheck,
   initialOwned,
   isLight,
+  isRawAppId,
   looksLikeLink,
   matchesBrand,
   matchesQuery,
@@ -200,7 +201,12 @@ describe("matchesRow", () => {
     expect(matchesBrand(disguised, "tbank")).toBe(true);
     expect(matchesBrand(byBundle, "sber")).toBe(true);
     expect(matchesBrand(disguised, "vtb")).toBe(false);
-    expect(BRAND_FILTERS.length).toBeGreaterThanOrEqual(6);
+    expect(BRAND_FILTERS.length).toBeGreaterThanOrEqual(10);
+    expect(isRawAppId("417281773")).toBe(true);
+    expect(isRawAppId("id417281773")).toBe(true);
+    expect(isRawAppId("https://apps.apple.com/ru/app/id417281773")).toBe(false);
+    expect(matchesBrand(row(417281773, "PatrolKit", { aliases: ["Авито"] }), "avito")).toBe(true);
+    expect(matchesBrand(row(6744154094, "Сила Звука", { aliases: ["СберЗвук"] }), "zvuk")).toBe(true);
     expect(looksLikeLink("https://apps.apple.com/ru/app/id492224193")).toBe(true);
     expect(looksLikeLink("492224193")).toBe(true);
     expect(looksLikeLink("Сбербанк")).toBe(false);

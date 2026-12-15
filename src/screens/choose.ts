@@ -26,6 +26,7 @@ import {
   idleRowsForAutoCheck,
   initialOwned,
   isLight,
+  isRawAppId,
   looksLikeLink,
   mergePurchases,
   needsRelogin,
@@ -54,9 +55,9 @@ import {
   type CellTone,
   type OwnedMap,
 } from "../rows";
-import type { DropDto, FoundVersionDto, HistoryOutcome, HistoryProgress, InstalledDto, OwnedEvent, PurchasesProgress, RowDto, RowsDto, RunDto, SourceRowsDto, UiError, VersionDto, VersionsDto } from "../types";
+import type { DropDto, FoundVersionDto, HistoryOutcome, HistoryProgress, InstalledDto, OwnedEvent, PrivacyImportDto, PurchasesProgress, RowDto, RowsDto, RunDto, SourceRowsDto, UiError, VersionDto, VersionsDto } from "../types";
 import { canPickVersion, findOffered, foundMessage, recheckFrom, splitStart, startVersions, tooOldNote, versionLabel, waitText } from "../versions";
-import { HISTORY_HINT, HISTORY_STEPS, historyProgressText, historyResultText, keptHistory, mergeHistoryRows, takeHistoryForAccount } from "../history";
+import { HISTORY_HINT, HISTORY_STEPS, historyProgressText, historyResultText, keptHistory, mergeHistoryRows, rememberHistory, takeHistoryForAccount } from "../history";
 
 /** Значок: буква на цвете; `img` — иконка App Store поверх буквы (не загрузилась — снова буква). */
 export function appIcon(r: RowDto, img?: HTMLImageElement | null): HTMLElement {
@@ -307,7 +308,9 @@ register("choose", () => {
         searchRevision++;
         setIconStatus("");
         query = search.value;
-        searchLinkBtn.hidden = !looksLikeLink(query);
+        const trimmed = query.trim();
+        searchLinkBtn.hidden = !looksLikeLink(trimmed);
+        searchLinkBtn.textContent = isRawAppId(trimmed) ? "Проверить ID" : "Добавить по ссылке";
         limits.clear();
         scheduleStore();
         renderChips();
@@ -421,6 +424,25 @@ register("choose", () => {
     historySteps,
     historyMsg,
   );
+  const privacyBtn = h("button", { class: "btn ghost small", text: "Выбрать CSV или ZIP", attrs: { type: "button" }, on: { click: safe(importPrivacyFile) } });
+  const privacyMsg = h("p", { class: "note hx-msg", attrs: { role: "status", "aria-live": "polite" } });
+  privacyMsg.hidden = true;
+  const privacyCard = h(
+    "div",
+    { class: "find-card" },
+    h(
+      "div",
+      { class: "fc-head" },
+      h(
+        "div",
+        { class: "fm-text" },
+        h("b", { text: "4. Выгрузка Apple Privacy (CSV / ZIP)" }),
+        h("span", { class: "note", text: "privacy.apple.com → Данные Apple Media Services → Store Free Transaction History.csv: все приложения аккаунта с 2008 года." }),
+      ),
+      h("div", { class: "fc-acts" }, privacyBtn),
+    ),
+    privacyMsg,
+  );
   const findMore = h(
     "section",
     { class: "findmore scroll", attrs: { id: "missing-app", "aria-labelledby": "missing-title" } },
@@ -453,6 +475,7 @@ register("choose", () => {
           tips,
         ),
       ),
+      privacyCard,
     ),
   );
   findMore.hidden = true;
@@ -517,6 +540,64 @@ register("choose", () => {
     historyMsg.hidden = false;
   }
 
+  function privacyStatus(text: string, opts: { error?: boolean; show?: boolean } = {}) {
+    privacyMsg.className = opts.error ? "error hx-msg" : "note hx-msg";
+    privacyMsg.replaceChildren(h("span", { text }));
+    if (opts.show) {
+      privacyMsg.append(
+        h("button", {
+          class: "link",
+          text: "Показать",
+          attrs: { type: "button" },
+          on: { click: showHistoryGroup },
+        }),
+      );
+    }
+    privacyMsg.hidden = false;
+  }
+
+  async function importPrivacyFile() {
+    if (left || accountGeneration !== state.account_generation || privacyBtn.disabled) return;
+    const prev = privacyBtn.textContent ?? "Выбрать CSV или ZIP";
+    privacyBtn.disabled = true;
+    privacyBtn.textContent = "Читаем файл…";
+    try {
+      const res = await call<PrivacyImportDto | null>("pick_privacy_history");
+      if (left || accountGeneration !== state.account_generation || !res) return;
+      if (res.found === 0) {
+        const msg = "В выбранном файле не нашлось приложений iPhone. Нужен Store Free Transaction History.csv или .zip с privacy.apple.com.";
+        privacyStatus(msg);
+        if (findMore.hidden) {
+          historyNote = { text: msg, error: false, show: false };
+          renderList();
+        }
+        return;
+      }
+      const accountEmail = state.account?.email ?? null;
+      const synthetic: HistoryOutcome = {
+        rows: res.rows,
+        found: res.found,
+        error: null,
+        account: accountEmail,
+        epoch: 0,
+      };
+      if (accountEmail) state.history = rememberHistory(state.history, synthetic);
+      applyHistoryOutcome(synthetic, false);
+      privacyStatus(historyResultText(res.found, res.added), { show: res.found > 0 });
+    } catch (e) {
+      if (left || accountGeneration !== state.account_generation) return;
+      const msg = errorText(asUiError(e));
+      privacyStatus(msg, { error: true });
+      if (findMore.hidden) {
+        historyNote = { text: msg, error: true, show: false };
+        renderList();
+      }
+    } finally {
+      privacyBtn.disabled = false;
+      privacyBtn.textContent = prev;
+    }
+  }
+
   /** Переход к разделу «История Apple ID»: сброс поиска и фильтров, фокус в поиск. */
   function showHistoryGroup() {
     searchRevision++;
@@ -550,18 +631,20 @@ register("choose", () => {
     historyStatus(historyProgressText(p.found), { busy: true });
   }
 
-  function applyHistoryOutcome(o: HistoryOutcome) {
+  function applyHistoryOutcome(o: HistoryOutcome, showInHistoryCard = true) {
     const nextHistory = mergeHistoryRows(historyRows, o.rows);
     const t = takeHistoryForAccount(rows, owned, { ...o, rows: nextHistory }, state.account?.email ?? null);
     if (!t) return;
     historyRows = nextHistory;
     historyIds = new Set(historyRows.map((row) => row.track_id));
-    setHistoryPhase("idle");
-    historyBtn.textContent = "Найти ещё раз";
+    if (showInHistoryCard) {
+      setHistoryPhase("idle");
+      historyBtn.textContent = "Найти ещё раз";
+    }
     rows = t.rows;
     owned = t.owned;
     const text = o.error ?? historyResultText(o.found, t.added.length);
-    historyStatus(text, { error: o.error !== null, show: o.found > 0 });
+    if (showInHistoryCard) historyStatus(text, { error: o.error !== null, show: o.found > 0 });
     historyNote = { text, error: o.error !== null, show: o.found > 0 };
     renderChips();
     renderList();
@@ -1404,6 +1487,10 @@ register("choose", () => {
               : "По выбранным фильтрам ничего не найдено.";
         parts.push(h("p", { class: "empty", text: msg }));
         const actions = h("div", { class: "empty-actions" });
+        const rawId = searchId(query);
+        if (rawId) {
+          actions.append(h("button", { class: "btn go small", text: `Проверить ID ${rawId} в моём Apple ID`, attrs: { type: "button" }, on: { click: safe(addFromSearch) } }));
+        }
         if (query.trim() || onlyRemoved || selectedBrand !== null || onlyUpdates || onlyMissing.checked) {
           actions.append(h("button", { class: "btn ghost small", text: "Сбросить фильтры", attrs: { type: "button" }, on: { click: resetAllFilters } }));
         }
@@ -1417,6 +1504,14 @@ register("choose", () => {
             }),
           );
         }
+        actions.append(
+          h("button", {
+            class: "btn ghost small",
+            text: "Импорт Apple Privacy (CSV/ZIP)",
+            attrs: { type: "button" },
+            on: { click: safe(importPrivacyFile) },
+          }),
+        );
         if (targetPhone()) {
           actions.append(h("button", { class: "btn ghost small", text: "Значки с iPhone", attrs: { type: "button" }, on: { click: safe(() => iconsDialog.open()) } }));
         }

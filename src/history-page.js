@@ -41,7 +41,11 @@
         var lc = pli.localizedContent;
         items.push({
           adamId: String(pli.adamId),
-          name: lc && typeof lc.nameForDisplay === "string" ? lc.nameForDisplay : "",
+          name: lc && typeof lc.nameForDisplay === "string" && lc.nameForDisplay.trim()
+            ? lc.nameForDisplay
+            : typeof pli.title === "string"
+              ? pli.title
+              : "",
           type: "IOSApp",
           date: typeof pli.pliDate === "string" ? pli.pliDate : null,
         });
@@ -131,7 +135,7 @@
 
   /** Текст плашки. Просьба листать верна и тогда, когда скрипт догружает пачки сам. */
   function bannerText(found, phase) {
-    if (phase === "done") return "Готово, найдено " + found + ". Закройте окно, чтобы вернуться к списку.";
+    if (phase === "done") return "Готово, найдено " + found + ". Если нужного нет — введите его название в поиск на этой странице, затем закройте окно.";
     if (phase === "error") return "Дальше история не загрузилась, найдено " + found + ". Возвращаемся в программу…";
     return "Войдите и пролистайте список покупок вниз до конца — так подгрузятся все приложения. Найдено: " + found;
   }

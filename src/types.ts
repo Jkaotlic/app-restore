@@ -269,3 +269,9 @@ export interface DropDto {
   errors: UiError[];
   no_files: boolean;
 }
+
+export interface PrivacyImportDto {
+  rows: RowDto[];
+  found: number;
+  added: number;
+}

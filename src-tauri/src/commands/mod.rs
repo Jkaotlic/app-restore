@@ -2881,6 +2881,137 @@ pub async fn pick_ipa(
         .map_err(|e| ui("pick_ipa", e))
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PrivacyImportDto {
+    pub rows: Vec<RowDto>,
+    pub found: usize,
+    pub added: usize,
+}
+
+pub(crate) async fn import_privacy_items_inner(
+    state: &AppState,
+    email: Option<String>,
+    epoch: u64,
+    history_generation: u64,
+    items: Vec<crate::history::Found>,
+) -> PrivacyImportDto {
+    let found = items.len();
+    if items.is_empty() {
+        crate::log::write("history", "privacy import: найдено 0, новых 0");
+        return PrivacyImportDto {
+            rows: vec![],
+            found: 0,
+            added: 0,
+        };
+    }
+    let current = || state.account_is_current(email.as_deref(), epoch);
+    let not_forgotten = || {
+        email
+            .as_deref()
+            .is_none_or(|a| state.history_store.generation(a) == history_generation)
+    };
+    let mut rows = vec![];
+    let mut added = 0;
+    if current() && not_forgotten() {
+        let ids: Vec<i64> = items.iter().map(|f| f.id).collect();
+        let present_ru = state
+            .lookup
+            .present_in(&ids, "ru")
+            .await
+            .ok()
+            .map(|p| p.ids);
+        if current() && not_forgotten() {
+            let known = state.on_screen().await;
+            if current() && not_forgotten() {
+                let new = crate::history::fresh(&items, &known);
+                let made = state
+                    .with_ctx(|ctx| {
+                        items
+                            .iter()
+                            .map(|f| logic::history_row(f, ctx, present_ru.as_ref()))
+                            .collect()
+                    })
+                    .await;
+                if not_forgotten()
+                    && state.extend_screen_extra_if_current(
+                        email.as_deref(),
+                        epoch,
+                        items.iter().map(|f| f.id),
+                    )
+                {
+                    added = new.len();
+                    rows = made;
+                }
+            }
+        }
+    }
+    let remembered = email.as_deref().is_none_or(|at| {
+        state
+            .history_store
+            .remember_if(at, &items, history_generation)
+    });
+    if !remembered || !not_forgotten() {
+        rows = vec![];
+        added = 0;
+    }
+    crate::log::write(
+        "history",
+        &format!("privacy import: найдено {found}, новых {added}"),
+    );
+    PrivacyImportDto { rows, found, added }
+}
+
+/// «Импорт Apple Privacy (CSV / ZIP)…»: выбирает файл локально и переносит найденные
+/// приложения аккаунта на экран «Выбор» и в `history_store`. Отмена диалога — `null`.
+#[tauri::command]
+pub async fn pick_privacy_history(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<PrivacyImportDto>, UiError> {
+    use tauri_plugin_dialog::DialogExt;
+    let (email, epoch, history_generation) = loop {
+        let identity = state.account_identity();
+        let generation = identity
+            .0
+            .as_deref()
+            .map(|e| state.history_store.generation(e))
+            .unwrap_or(0);
+        if state.account_identity() == identity {
+            break (identity.0, identity.1, generation);
+        }
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .add_filter("Apple Privacy (CSV / ZIP)", &["csv", "zip"])
+        .pick_file(move |f| {
+            let _ = tx.send(f);
+        });
+    let Some(picked) = rx.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let path = picked.into_path().map_err(|e| {
+        ui(
+            "pick_privacy_history",
+            AppError::Unknown {
+                detail: format!("picked path: {e}"),
+            },
+        )
+    })?;
+    let items =
+        tauri::async_runtime::spawn_blocking(move || crate::privacy_import::parse_path(&path))
+            .await
+            .unwrap_or_else(|e| {
+                Err(AppError::Unknown {
+                    detail: format!("privacy import: {e}"),
+                })
+            })
+            .map_err(|e| ui("pick_privacy_history", e))?;
+    Ok(Some(
+        import_privacy_items_inner(&state, email, epoch, history_generation, items).await,
+    ))
+}
+
 /// Поставить копию на телефон `udid`. Путь принимается, только если он внутри «Мои приложения»
 /// (после разворота ссылок). Ставит очередь (`install_on`) на этот телефон, не меняя выбранный
 /// для главного потока; прогресс — события `job` с возвращённым ключом.
@@ -4617,5 +4748,58 @@ mod tests {
                 .all(|args| !args.iter().any(|a| a == "477153628")),
             "unexpected calls for unrelated stale catalog app: {calls:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn privacy_import_saves_history_and_isolates_account_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_runner(Arc::new(FakeRunner::new(vec![])), dir.path());
+        *state.account.lock().unwrap() = Some(crate::ipatool::session::Account {
+            email: "a@example.com".into(),
+            name: "A".into(),
+        });
+        let epoch_a = state.account_epoch.load(Ordering::SeqCst);
+        let gen_a = state.history_store.generation("a@example.com");
+        let dto = import_privacy_items_inner(
+            &state,
+            Some("a@example.com".into()),
+            epoch_a,
+            gen_a,
+            vec![crate::history::Found {
+                id: 417281773,
+                name: Some("Авито".into()),
+                date: Some("2022-04-14".into()),
+            }],
+        )
+        .await;
+        assert_eq!((dto.found, dto.added, dto.rows.len()), (1, 1, 1));
+        assert_eq!(dto.rows[0].purchased_at.as_deref(), Some("2022-04-14"));
+        assert_eq!(state.history_store.found("a@example.com").len(), 1);
+
+        // Поздний результат от аккаунта A после смены эпохи не попадает на экран B,
+        // но остаётся сохранён в истории A.
+        let epoch_b = state.account_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        *state.account.lock().unwrap() = Some(crate::ipatool::session::Account {
+            email: "b@example.com".into(),
+            name: "B".into(),
+        });
+        let stale = import_privacy_items_inner(
+            &state,
+            Some("a@example.com".into()),
+            epoch_a,
+            gen_a,
+            vec![crate::history::Found {
+                id: 833449999,
+                name: Some("Звук".into()),
+                date: None,
+            }],
+        )
+        .await;
+        assert_eq!(stale.found, 1);
+        assert_eq!(stale.added, 0);
+        assert!(stale.rows.is_empty());
+        assert_eq!(state.history_store.found("a@example.com").len(), 2);
+        assert!(state.history_store.found("b@example.com").is_empty());
+        assert_eq!(state.account_epoch.load(Ordering::SeqCst), epoch_b);
     }
 }

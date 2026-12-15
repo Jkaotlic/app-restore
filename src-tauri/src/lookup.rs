@@ -355,6 +355,13 @@ fn search_url(base: &str, term: &str) -> String {
     )
 }
 
+fn search_global_url(base: &str, term: &str) -> String {
+    format!(
+        "{base}?term={}&entity=software&limit={SEARCH_LIMIT}",
+        url_encode(term)
+    )
+}
+
 /// Разбор ответа Search API. Записи без trackId или без имени пропускаются.
 fn parse_search(body: &str) -> Result<Vec<StoreApp>, AppError> {
     let v: Value = serde_json::from_str(body).map_err(|e| AppError::Unknown {
@@ -412,14 +419,40 @@ pub fn parse_search_for_tests(body: &str) -> Vec<StoreApp> {
     parse_search(body).unwrap()
 }
 
-/// Поиск в российском App Store (группа «В App Store»). Один запрос без повторов: человек ждёт
-/// ответа на экране, а следующий ввод всё равно пришлёт новый. Короткий запрос — пусто без сети.
+/// Поиск в российском и глобальном App Store (группа «В App Store»). Один параллельный проход
+/// без повторов: объединяет RU- и глобальные результаты без дублей (при ошибке одной витрины отдает
+/// вторую). Короткий запрос — пусто без сети.
 pub async fn search(fetch: &dyn Fetch, term: &str) -> Result<Vec<StoreApp>, AppError> {
     let term = term.trim();
     if term.chars().count() < SEARCH_MIN {
         return Ok(vec![]);
     }
-    parse_search(&fetch.get(&search_url(SEARCH_URL, term)).await?)
+    let ru_url = search_url(SEARCH_URL, term);
+    let global_url = search_global_url(SEARCH_URL, term);
+    let (ru_res, global_res) = tokio::join!(fetch.get(&ru_url), fetch.get(&global_url));
+    let ru_parsed = ru_res.and_then(|body| parse_search(&body));
+    let global_parsed = global_res.and_then(|body| parse_search(&body));
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut any_ok = false;
+    let mut last_err = None;
+    for res in [ru_parsed, global_parsed] {
+        match res {
+            Ok(list) => {
+                any_ok = true;
+                for app in list {
+                    if seen.insert(app.track_id) {
+                        out.push(app);
+                    }
+                }
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if !any_ok && let Some(err) = last_err {
+        return Err(err);
+    }
+    Ok(out)
 }
 
 pub async fn bundle_item(fetch: &dyn Fetch, bundle: &str) -> Result<Option<i64>, AppError> {
@@ -931,6 +964,10 @@ mod tests {
             search_url("https://search.example.com/search", "Сбер & Ко"),
             "https://search.example.com/search?term=%D0%A1%D0%B1%D0%B5%D1%80%20%26%20%D0%9A%D0%BE&country=ru&entity=software&limit=50"
         );
+        assert_eq!(
+            search_global_url("https://search.example.com/search", "Spotify"),
+            "https://search.example.com/search?term=Spotify&entity=software&limit=50"
+        );
     }
 
     #[tokio::test]
@@ -945,9 +982,14 @@ mod tests {
         assert_eq!(got.len(), 4);
         assert_eq!(
             f.urls.lock().unwrap().as_slice(),
-            [format!(
-                "{SEARCH_URL}?term=%D0%BF%D1%80%D0%B8%D0%BC%D0%B5%D1%80&country=ru&entity=software&limit=50"
-            )]
+            [
+                format!(
+                    "{SEARCH_URL}?term=%D0%BF%D1%80%D0%B8%D0%BC%D0%B5%D1%80&country=ru&entity=software&limit=50"
+                ),
+                format!(
+                    "{SEARCH_URL}?term=%D0%BF%D1%80%D0%B8%D0%BC%D0%B5%D1%80&entity=software&limit=50"
+                ),
+            ]
         );
         let f = FakeFetch {
             body: Err(AppError::AppleUnavailable { status: None }),
@@ -956,6 +998,46 @@ mod tests {
         assert_eq!(
             search(&f, "пример").await,
             Err(AppError::AppleUnavailable { status: None })
+        );
+    }
+
+    #[tokio::test]
+    async fn search_merges_ru_and_global_and_tolerates_one_storefront_failure() {
+        struct SplitFetch {
+            ru_err: bool,
+        }
+        #[async_trait]
+        impl Fetch for SplitFetch {
+            async fn get(&self, url: &str) -> Result<String, AppError> {
+                if url.contains("country=ru") {
+                    if self.ru_err {
+                        return Err(AppError::AppleUnavailable { status: Some(503) });
+                    }
+                    return Ok(
+                        r#"{"results":[{"trackId":1,"trackName":"RU App","bundleId":"ru.app"}]}"#
+                            .into(),
+                    );
+                }
+                Ok(r#"{"results":[{"trackId":1,"trackName":"RU App Global","bundleId":"ru.app"},{"trackId":2,"trackName":"Spotify","bundleId":"com.spotify.client"}]}"#.into())
+            }
+        }
+        let merged = search(&SplitFetch { ru_err: false }, "spotify")
+            .await
+            .unwrap();
+        assert_eq!(
+            merged
+                .iter()
+                .map(|a| (a.track_id, a.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, "RU App"), (2, "Spotify")]
+        );
+
+        let fallback = search(&SplitFetch { ru_err: true }, "spotify")
+            .await
+            .unwrap();
+        assert_eq!(
+            fallback.iter().map(|a| a.track_id).collect::<Vec<_>>(),
+            vec![1, 2]
         );
     }
 
