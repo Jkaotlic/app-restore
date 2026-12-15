@@ -675,7 +675,9 @@
     "letter": "Ф",
     "color": "#00A94F",
     "category": "bank",
-    "source": "https://web.archive.org/web/2/https://apps.apple.com/ru/developer/finam-jsc/id434829197"
+    "source": "https://web.archive.org/web/2/https://apps.apple.com/ru/developer/finam-jsc/id434829197",
+    "status": "back_in_store",
+    "seller": "FINAM Jsc"
   },
   {
     "track_id": 1445871345,
@@ -1849,7 +1851,7 @@
     "color": "#8E24AA",
     "category": "social",
     "source": "https://github.com/kda2495/IPA_Downloader/blob/c137feeb43b46e01db79d001f9d52da3c85774ed/Files/AppsList.txt#L147",
-    "status": "back_in_store",
+    "status": "removed",
     "seller": "Tyler Diaz",
     "disguised": true,
     "artist_id": 1896299931,
@@ -1863,7 +1865,7 @@
     "color": "#039BE5",
     "category": "social",
     "source": "https://github.com/kda2495/IPA_Downloader/blob/c137feeb43b46e01db79d001f9d52da3c85774ed/Files/AppsList.txt#L149",
-    "status": "back_in_store",
+    "status": "removed",
     "seller": "DUROMA s.r.o.",
     "disguised": true,
     "artist_id": 6801144028,
@@ -1984,7 +1986,7 @@
     "color": "#8E24AA",
     "category": "other",
     "source": "https://github.com/kda2495/IPA_Downloader/blob/c137feeb43b46e01db79d001f9d52da3c85774ed/Files/AppsList.txt#L216",
-    "status": "back_in_store",
+    "status": "removed",
     "seller": "Artemij Kluchnikov",
     "disguised": true,
     "artist_id": 1860304408,
