@@ -191,6 +191,7 @@ impl IdeviceHub {
             "ApplicationType".into(),
             plist::Value::String("User".into()),
         );
+        opts.insert("ShowPlaceholders".into(), plist::Value::Boolean(true));
         let attrs = BROWSE_ATTRS
             .iter()
             .map(|a| plist::Value::String(a.to_string()))
@@ -205,13 +206,15 @@ impl IdeviceHub {
 }
 
 /// Поля Browse: проверено вживую 26.10 (282 приложения за 225 мс).
-const BROWSE_ATTRS: [&str; 6] = [
+/// `ShowPlaceholders` + `IsPlaceholder` добавлены, чтобы видеть сгруженные приложения с облачком.
+const BROWSE_ATTRS: [&str; 7] = [
     "CFBundleIdentifier",
     "CFBundleDisplayName",
     "CFBundleName",
     "CFBundleShortVersionString",
     "CFBundleVersion",
     "iTunesMetadata",
+    "IsPlaceholder",
 ];
 
 async fn push_and_install(

@@ -32,6 +32,9 @@ pub struct InstalledApp {
     /// не отдаётся (`skip`), интерфейс получает только маску (`mask_email`).
     #[serde(skip)]
     pub purchaser: Option<String>,
+    /// Сгруженное приложение (облачко на иконке): `IsPlaceholder = true` в `installation_proxy`.
+    #[serde(default)]
+    pub is_placeholder: bool,
 }
 
 /// Что нужно из iTunesMetadata.
@@ -107,12 +110,17 @@ pub fn installed_from_browse(list: &[plist::Value]) -> Vec<InstalledApp> {
                 Some(plist::Value::Dictionary(m)) => itunes_meta(m),
                 _ => ItunesMeta::default(),
             };
+            let is_placeholder = d
+                .get("IsPlaceholder")
+                .and_then(plist::Value::as_boolean)
+                .unwrap_or(false);
             Some(InstalledApp {
                 bundle_id,
                 name,
                 version,
                 item_id: meta.item_id,
                 purchaser: meta.purchaser,
+                is_placeholder,
             })
         })
         .collect()
@@ -832,6 +840,7 @@ mod tests {
             version: String::new(),
             item_id: None,
             purchaser: p.map(str::to_string),
+            is_placeholder: false,
         }
     }
 
@@ -966,10 +975,18 @@ mod tests {
                     ),
                 ),
             ]),
-            // битые метаданные не прячут приложение
+            // битые метаданные не прячут приложение; IsPlaceholder = false явно
             entry(&[
                 ("CFBundleIdentifier", s("com.example.bad")),
                 ("iTunesMetadata", plist::Value::Data(b"zz".to_vec())),
+                ("IsPlaceholder", plist::Value::Boolean(false)),
+            ]),
+            // сгруженное приложение с облачком: IsPlaceholder = true
+            entry(&[
+                ("CFBundleIdentifier", s("com.example.offloaded")),
+                ("CFBundleDisplayName", s("Сгруженное")),
+                ("CFBundleShortVersionString", s("3.1")),
+                ("IsPlaceholder", plist::Value::Boolean(true)),
             ]),
             entry(&[("CFBundleDisplayName", s("без bundle id"))]),
             s("не словарь"),
@@ -982,28 +999,40 @@ mod tests {
                     name: "СберБанк".into(),
                     version: "12.14.0".into(),
                     item_id: Some(492224193),
-                    purchaser: Some("owner@example.com".into())
+                    purchaser: Some("owner@example.com".into()),
+                    is_placeholder: false,
                 },
                 InstalledApp {
                     bundle_id: "com.example.corp".into(),
                     name: "Corp".into(),
                     version: "7".into(),
                     item_id: None,
-                    purchaser: None
+                    purchaser: None,
+                    is_placeholder: false,
                 },
                 InstalledApp {
                     bundle_id: "com.example.dict".into(),
                     name: "com.example.dict".into(),
                     version: String::new(),
                     item_id: Some(77),
-                    purchaser: Some("old@example.com".into())
+                    purchaser: Some("old@example.com".into()),
+                    is_placeholder: false,
                 },
                 InstalledApp {
                     bundle_id: "com.example.bad".into(),
                     name: "com.example.bad".into(),
                     version: String::new(),
                     item_id: None,
-                    purchaser: None
+                    purchaser: None,
+                    is_placeholder: false,
+                },
+                InstalledApp {
+                    bundle_id: "com.example.offloaded".into(),
+                    name: "Сгруженное".into(),
+                    version: "3.1".into(),
+                    item_id: None,
+                    purchaser: None,
+                    is_placeholder: true,
                 },
             ]
         );

@@ -720,7 +720,18 @@ describe("row cells", () => {
     expect(phoneCell(row(1, "A", { installed_version: "1" }), false)).toEqual({ have: "—", newer: null });
     expect(phoneCell(row(1, "A", { installed_version: "21.3", available_version: "22.1" }), true)).toEqual({ have: "21.3", newer: "22.1" });
     expect(phoneCell(row(1, "A", { installed_version: "" }), true)).toEqual({ have: "есть", newer: null });
+    expect(phoneCell(row(1, "A", { offloaded: true, available_version: "22.1" }), true)).toEqual({ have: "сгружено ☁️", newer: null });
     expect(phoneCell(row(1, "A"), true)).toEqual({ have: "не установлено", newer: null });
+  });
+  it("phone chip includes offloaded apps and onlyOffloaded filters to them", () => {
+    const installed = row(1, "InstalledApp", { installed_version: "1.0", available_version: "2.0" });
+    const offloaded = row(2, "CloudApp", { offloaded: true, installed_version: null, available_version: "3.0" });
+    const absent = row(3, "NotHere");
+    const list = [installed, offloaded, absent];
+    expect(hasNewer(offloaded)).toBe(false);
+    expect(chipCounts(list, "", true).phone).toBe(2);
+    expect(visibleGroups(list, "phone", "", { withPhone: true }).flatMap((g) => g.rows).map((r) => r.track_id)).toEqual([1, 2]);
+    expect(visibleGroups(list, "phone", "", { withPhone: true, onlyOffloaded: true }).flatMap((g) => g.rows).map((r) => r.track_id)).toEqual([2]);
   });
   it("phoneCell: equal versions are not newer", () => {
     expect(phoneCell(row(1, "A", { installed_version: "2.0", available_version: "2.0" }), true)).toEqual({ have: "2.0", newer: null });

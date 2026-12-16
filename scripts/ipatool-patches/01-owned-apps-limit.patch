@@ -1,0 +1,13 @@
+diff --git a/pkg/appstore/appstore_owned_apps.go b/pkg/appstore/appstore_owned_apps.go
+index 1111111..2222222 100644
+--- a/pkg/appstore/appstore_owned_apps.go
++++ b/pkg/appstore/appstore_owned_apps.go
+@@ -18,7 +18,7 @@ import (
+ 
+ const (
+ 	DefaultOwnedAppsLimit = 10
+-	MaxOwnedAppsLimit     = 100
++	MaxOwnedAppsLimit     = 10000
+ 
+ 	ownedAppsMediaKind       = 131072
+ 	ownedArcadeAppsMediaKind = 262144

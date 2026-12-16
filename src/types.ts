@@ -74,6 +74,8 @@ export interface RowDto {
   purchased_at?: string | null;
   /** Замаскированный выпуск под другим названием. */
   disguised?: boolean;
+  /** Сгруженное приложение (облачко ☁️) на целевом телефоне (`IsPlaceholder = true`). */
+  offloaded?: boolean;
   /** Только у `store`, ставит интерфейс: запрос, на который App Store вернул строку. */
   store_term?: string;
 }
@@ -145,6 +147,7 @@ export interface InstalledDto {
   name: string;
   version: string;
   item_id: number | null;
+  is_placeholder?: boolean;
 }
 
 export type JobDto =
@@ -274,4 +277,13 @@ export interface PrivacyImportDto {
   rows: RowDto[];
   found: number;
   added: number;
+}
+
+export interface AccountHistoryDto {
+  rows: RowDto[];
+  found: number;
+  added: number;
+  years_from: number;
+  years_to: number;
+  auth_fallback: boolean;
 }

@@ -767,6 +767,11 @@ impl Sessions {
         })
     }
 
+    /// Читает текущие `account` + `cookies` сессии ipatool (алиас для чтения перед API-запросами).
+    pub fn read_current_raw(&self) -> Result<Raw, String> {
+        self.capture()
+    }
+
     /// Поставить вход ipatool: сначала запись `account`, потом cookies. `None` — убрать.
     pub fn apply(&self, raw: &Raw) -> Result<(), String> {
         match &raw.account {

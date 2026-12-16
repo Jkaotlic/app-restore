@@ -1,13 +1,13 @@
 # Pinned ipatool sidecar (https://github.com/majd/ipatool). Format: key=value.
 #
-# macOS: release v2.8.1, built from source without local patches: upstream
-# (3e84853e) already carries the fixes we patched 2.7.0/2.8.0 for — delisted
-# redownloads, legacy packages and the small-read buffering during cold
-# preparation. Recipes change when Apple changes something; bump the pin then.
+# macOS: main after v2.8.1 (c06da880 — parallel SAP/ADI/DAAP, Unicorn optimizations,
+# range read-ahead, terms acceptance, Linux/x86-64 fixes) + local patch raising
+# MaxOwnedAppsLimit from 100 to 10000 so list-purchases fetches all purchases in
+# one run instead of re-downloading DAAP per 100-item page.
 SOURCE_REPO=https://github.com/majd/ipatool.git
-SOURCE_COMMIT=3e84853e2e5d60540a5022b64895d496910144eb
+SOURCE_COMMIT=c06da8805a2093484781bdcf39d9995a6362b530
 GO_VERSION=1.26.5
-BUILD_VERSION=2.8.1-restore.1
+BUILD_VERSION=2.8.1-restore.2
 #
 # Windows: official release archive (the Windows build is a check only and never released).
 # ARCHIVE_* = sha256 of the release .tar.gz (matches GitHub asset digest).

@@ -42,6 +42,14 @@ pub const LIMITS: Limits = Limits {
     keychain_wait: Duration::from_secs(30),
 };
 
+/// Сколько покупок просим за раз: на macOS пропатченный ipatool отдаёт до 10 000 за один
+/// запуск вместо повторных выкачиваний DAAP по 100 штук; на Windows 100 (плюс мягкий откат).
+pub(crate) const PURCHASES_PAGE_LIMIT: u32 = if cfg!(target_os = "macos") {
+    10_000
+} else {
+    100
+};
+
 /// Ответ ipatool не того вида: в подробности только вид (`LoggedIn`, `Purchases`…). Поля не
 /// пишутся — в `LoggedIn` настоящие имя и адрес человека.
 fn unexpected(o: &IpaOutcome) -> AppError {
@@ -508,7 +516,8 @@ impl Session {
         }
     }
 
-    /// Все покупки для iPhone, по 100 на страницу. `on_page(страница, всего покупок)` после каждой.
+    /// Все покупки для iPhone, по `PURCHASES_PAGE_LIMIT` на страницу (на macOS до 10 000, с
+    /// автоматическим откатом на 100). `on_page(страница, всего покупок)` после каждой.
     /// `current()` вернул false — цепочка устарела (новый `load_purchases` или выход): после текущей
     /// страницы останавливаемся с `Err(Unknown "purchases cancelled")`.
     pub async fn all_purchases(
@@ -519,27 +528,43 @@ impl Session {
         const MAX_PAGES: u32 = 1000;
         let mut all: Vec<OwnedApp> = Vec::new();
         let mut total_seen = 0usize;
-        for page in 1..=MAX_PAGES {
+        let mut limit = PURCHASES_PAGE_LIMIT;
+        let mut page = 1u32;
+        while page <= MAX_PAGES {
             let args = [
                 "list-purchases",
                 "--platform",
                 "iphone",
                 "-l",
-                "100",
+                &limit.to_string(),
                 "-p",
                 &page.to_string(),
             ]
             .map(String::from)
             .to_vec();
-            let outcome = self.call_retry_if(args, current).await.map_err(|e| {
-                if current() {
-                    e
-                } else {
-                    AppError::Unknown {
-                        detail: "purchases cancelled".into(),
-                    }
+            let outcome = match self.call_retry_if(args, current).await {
+                Ok(outcome) => outcome,
+                Err(AppError::Unknown { detail })
+                    if current()
+                        && page == 1
+                        && limit > 100
+                        && detail
+                            .to_ascii_lowercase()
+                            .contains("max results must not exceed") =>
+                {
+                    limit = 100;
+                    continue;
                 }
-            })?;
+                Err(e) => {
+                    return Err(if current() {
+                        e
+                    } else {
+                        AppError::Unknown {
+                            detail: "purchases cancelled".into(),
+                        }
+                    });
+                }
+            };
             match outcome {
                 IpaOutcome::Purchases { apps, total, .. } => {
                     total_seen = total as usize;
@@ -557,6 +582,7 @@ impl Session {
                     if empty {
                         break;
                     }
+                    page += 1;
                 }
                 o => return Err(unexpected(&o)),
             }
@@ -872,6 +898,7 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), [(1, 250), (2, 250), (3, 250)]);
         let calls = r.calls();
         assert_eq!(calls.len(), 3);
+        let expected_limit = PURCHASES_PAGE_LIMIT.to_string();
         for (i, c) in calls.iter().enumerate() {
             assert_eq!(
                 c,
@@ -880,7 +907,7 @@ mod tests {
                     "--platform",
                     "iphone",
                     "-l",
-                    "100",
+                    &expected_limit,
                     "-p",
                     &(i + 1).to_string(),
                     "--non-interactive",
@@ -889,6 +916,31 @@ mod tests {
                 ])
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn all_purchases_falls_back_to_100_when_binary_caps_limit() {
+        let cap_err = RunResult {
+            stdout: "{\"level\":\"fatal\",\"error\":\"max results must not exceed 100\"}\n".into(),
+            exit_code: 1,
+            stderr: String::new(),
+        };
+        let r = Arc::new(FakeRunner::new(vec![
+            cap_err,
+            page(1, 100, 150),
+            page(2, 50, 150),
+        ]));
+        let apps = session(&r, &[])
+            .all_purchases(&|_, _| {}, &|| true)
+            .await
+            .unwrap();
+        assert_eq!(apps.len(), 150);
+        let calls = r.calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0][4], "10000");
+        assert_eq!(calls[1][4], "100");
+        assert_eq!(calls[2][4], "100");
     }
 
     #[tokio::test]

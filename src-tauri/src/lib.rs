@@ -2,6 +2,7 @@ mod accounts;
 mod app_link;
 mod catalog;
 mod commands;
+mod commerce_history;
 mod device;
 mod dropped;
 mod errors;
@@ -118,6 +119,7 @@ pub fn run() {
             commands::all_copies,
             commands::pick_ipa,
             commands::pick_privacy_history,
+            commands::fetch_account_history,
             commands::install_copy,
             commands::copy_account_match,
             commands::set_source_phone,

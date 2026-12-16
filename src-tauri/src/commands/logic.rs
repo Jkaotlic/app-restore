@@ -134,6 +134,9 @@ pub struct RowDto {
     /// Замаскированный выпуск под другим названием.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disguised: bool,
+    /// Сгруженное приложение (облачко ☁️) на целевом телефоне (`IsPlaceholder = true`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub offloaded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -164,6 +167,7 @@ pub fn row_dto(r: AppRow) -> RowDto {
         seller: r.seller,
         purchased_at: None,
         disguised: r.disguised,
+        offloaded: r.offloaded,
         ipad_only: r.ipad_only,
         installed_version: r.installed_version,
         available_version: r.available_version,
@@ -565,11 +569,14 @@ pub fn refresh_target(
     }
 }
 
-/// Версия приложения строки «С этого iPhone» на цели установки; `None` — не стоит или цели нет.
-fn target_version(ctx: &RowCtx, track_id: i64, bundle_id: &str) -> Option<String> {
-    ctx.installed
-        .and_then(|l| crate::catalog::find_installed(l, track_id, bundle_id))
-        .map(|a| a.version.clone())
+/// Версия, состояние и признак сгруженности приложения на цели установки.
+fn target_status(
+    ctx: &RowCtx,
+    track_id: i64,
+    bundle_id: &str,
+    available_version: Option<&str>,
+) -> (Option<String>, InstallState, bool) {
+    crate::catalog::target_install_status(ctx.installed, track_id, bundle_id, available_version)
 }
 
 /// Покупатель приложения с телефона — не Apple ID программы: его маска. Сравнение без регистра и
@@ -584,7 +591,8 @@ fn phone_row(track_id: i64, a: &InstalledApp, ctx: &RowCtx) -> RowDto {
     let purchaser_masked = other_purchaser(a.purchaser.as_deref(), ctx.account);
     let other_account = purchaser_masked.is_some();
     let available_version = ctx.latest.get(&track_id).cloned();
-    let installed_version = target_version(ctx, track_id, &a.bundle_id);
+    let (installed_version, install_state, offloaded) =
+        target_status(ctx, track_id, &a.bundle_id, available_version.as_deref());
     let name = if a.name.trim().is_empty() {
         a.bundle_id.clone()
     } else {
@@ -601,10 +609,7 @@ fn phone_row(track_id: i64, a: &InstalledApp, ctx: &RowCtx) -> RowDto {
         source: "phone",
         letter: None,
         color: None,
-        install_state: crate::catalog::install_state(
-            installed_version.as_deref(),
-            available_version.as_deref(),
-        ),
+        install_state,
         installed_version,
         available_version,
         ipad_only: false,
@@ -618,6 +623,7 @@ fn phone_row(track_id: i64, a: &InstalledApp, ctx: &RowCtx) -> RowDto {
         seller: None,
         purchased_at: None,
         disguised: false,
+        offloaded,
     }
 }
 
@@ -657,10 +663,8 @@ pub fn history_row(f: &Found, ctx: &RowCtx, present_ru: Option<&HashSet<i64>>) -
         }
     }
     let available_version = ctx.latest.get(&track_id).cloned();
-    let installed_version = ctx
-        .installed
-        .and_then(|list| crate::catalog::find_installed(list, track_id, ""))
-        .map(|a| a.version.clone());
+    let (installed_version, install_state, offloaded) =
+        target_status(ctx, track_id, "", available_version.as_deref());
     let removed_from_ru = match present_ru {
         Some(p) => !p.contains(&track_id),
         None => cat.is_some_and(|c| c.status.as_deref() != Some("back_in_store")),
@@ -676,10 +680,7 @@ pub fn history_row(f: &Found, ctx: &RowCtx, present_ru: Option<&HashSet<i64>>) -
         source: "history",
         letter: cat.map(|c| c.letter.clone()),
         color: cat.map(|c| c.color.clone()),
-        install_state: crate::catalog::install_state(
-            installed_version.as_deref(),
-            available_version.as_deref(),
-        ),
+        install_state,
         installed_version,
         available_version,
         ipad_only: cat.is_some_and(|c| c.ipad_only),
@@ -693,6 +694,7 @@ pub fn history_row(f: &Found, ctx: &RowCtx, present_ru: Option<&HashSet<i64>>) -
         seller: cat.and_then(|c| c.seller.clone()),
         purchased_at: f.date.clone(),
         disguised: cat.is_some_and(|c| c.disguised),
+        offloaded,
     }
 }
 
@@ -721,10 +723,8 @@ pub fn link_row(track_id: i64, ctx: &RowCtx, looked_up: Option<(String, String)>
     let (name, bundle_id) =
         looked_up.unwrap_or_else(|| (format!("Приложение {track_id}"), String::new()));
     let available_version = ctx.latest.get(&track_id).cloned();
-    let installed_version = ctx
-        .installed
-        .and_then(|list| crate::catalog::find_installed(list, track_id, &bundle_id))
-        .map(|a| a.version.clone());
+    let (installed_version, install_state, offloaded) =
+        target_status(ctx, track_id, &bundle_id, available_version.as_deref());
     RowDto {
         track_id,
         has_saved_copy: crate::catalog::find_saved(ctx.saved, track_id, &bundle_id).is_some(),
@@ -736,10 +736,7 @@ pub fn link_row(track_id: i64, ctx: &RowCtx, looked_up: Option<(String, String)>
         source: "link",
         letter: None,
         color: None,
-        install_state: crate::catalog::install_state(
-            installed_version.as_deref(),
-            available_version.as_deref(),
-        ),
+        install_state,
         installed_version,
         available_version,
         ipad_only: false,
@@ -753,6 +750,7 @@ pub fn link_row(track_id: i64, ctx: &RowCtx, looked_up: Option<(String, String)>
         seller: None,
         purchased_at: None,
         disguised: false,
+        offloaded,
     }
 }
 
@@ -954,10 +952,8 @@ pub fn store_rows(
                 .get(&a.track_id)
                 .cloned()
                 .or_else(|| (!a.version.is_empty()).then(|| a.version.clone()));
-            let installed_version = ctx
-                .installed
-                .and_then(|l| crate::catalog::find_installed(l, a.track_id, &a.bundle_id))
-                .map(|x| x.version.clone());
+            let (installed_version, install_state, offloaded) =
+                target_status(ctx, a.track_id, &a.bundle_id, available_version.as_deref());
             let seller = (!a.seller.trim().is_empty()).then_some(a.seller);
             RowDto {
                 track_id: a.track_id,
@@ -969,10 +965,7 @@ pub fn store_rows(
                 source: "store",
                 letter: None,
                 color: None,
-                install_state: crate::catalog::install_state(
-                    installed_version.as_deref(),
-                    available_version.as_deref(),
-                ),
+                install_state,
                 installed_version,
                 available_version,
                 ipad_only: a.ipad_only,
@@ -987,6 +980,7 @@ pub fn store_rows(
                 seller,
                 purchased_at: None,
                 disguised: false,
+                offloaded,
             }
         })
         .collect()
@@ -1056,10 +1050,8 @@ pub fn owned_event(
             .get(&track_id)
             .cloned()
             .or_else(|| r.as_ref().ok().and_then(|x| x.1.clone()));
-        let install_state = crate::catalog::install_state(
-            target_version(ctx, track_id, &a.bundle_id).as_deref(),
-            available_version.as_deref(),
-        );
+        let (_, install_state, _) =
+            target_status(ctx, track_id, &a.bundle_id, available_version.as_deref());
         return OwnedEvent {
             track_id,
             owned,
@@ -1095,9 +1087,14 @@ pub fn cached_installed(
         .unwrap_or_default()
 }
 
-/// Сколько страниц по 100 у `list-purchases` при `total` покупках (минимум одна).
+/// Сколько страниц при `total` покупках с шагом `PURCHASES_PAGE_LIMIT` (минимум одна).
 pub fn purchase_pages(total: u32) -> u32 {
-    total.div_ceil(100).max(1)
+    purchase_pages_with_limit(total, crate::ipatool::session::PURCHASES_PAGE_LIMIT)
+}
+
+/// Сколько страниц при `total` покупках и указанном размере страницы `limit`.
+pub fn purchase_pages_with_limit(total: u32, limit: u32) -> u32 {
+    total.div_ceil(limit.max(1)).max(1)
 }
 
 /// Событие `purchases_progress`: «Загружаем покупки: страница N из M».
@@ -2107,6 +2104,7 @@ mod tests {
                 seller: None,
                 purchased_at: None,
                 disguised: false,
+                offloaded: false,
             }
         );
         assert_eq!(
@@ -2176,7 +2174,39 @@ mod tests {
             version: version.into(),
             item_id: item,
             purchaser: None,
+            is_placeholder: false,
         }
+    }
+
+    #[test]
+    fn offloaded_apps_appear_in_phone_and_purchase_rows() {
+        let mut c = Ctx::new(vec![removed(900, "Сбер")]);
+        let offloaded_phone = InstalledApp {
+            is_placeholder: true,
+            ..inst("com.example.gone", "2.0", Some(50))
+        };
+        let offloaded_bought = InstalledApp {
+            is_placeholder: true,
+            ..inst("com.example.a", "1.0", Some(1))
+        };
+        let list = vec![offloaded_bought, offloaded_phone];
+        c.installed = Some(list.clone());
+        c.source = Some(list);
+        c.source_udid = Some("u".into());
+        let buy = vec![OwnedApp {
+            version: "1.5".into(),
+            ..app(1, "com.example.a", "App A")
+        }];
+        let d = purchase_rows(&c.get(), buy, Some(&HashSet::new()));
+        let bought_row = d.rows.iter().find(|r| r.track_id == 1).unwrap();
+        assert!(bought_row.offloaded);
+        assert_eq!(bought_row.installed_version, None);
+        assert_eq!(bought_row.install_state, InstallState::NotInstalled);
+        let phone = d.rows.iter().find(|r| r.track_id == 50).unwrap();
+        assert_eq!(phone.source, "phone");
+        assert!(phone.offloaded);
+        assert_eq!(phone.installed_version, None);
+        assert_eq!(phone.install_state, InstallState::NotInstalled);
     }
 
     #[test]
@@ -2567,11 +2597,14 @@ mod tests {
 
     #[test]
     fn purchase_pages_count() {
+        assert_eq!(purchase_pages_with_limit(0, 100), 1);
+        assert_eq!(purchase_pages_with_limit(1, 100), 1);
+        assert_eq!(purchase_pages_with_limit(100, 100), 1);
+        assert_eq!(purchase_pages_with_limit(101, 100), 2);
+        assert_eq!(purchase_pages_with_limit(741, 100), 8);
+        assert_eq!(purchase_pages_with_limit(741, 10_000), 1);
         assert_eq!(purchase_pages(0), 1);
-        assert_eq!(purchase_pages(1), 1);
         assert_eq!(purchase_pages(100), 1);
-        assert_eq!(purchase_pages(101), 2);
-        assert_eq!(purchase_pages(741), 8);
     }
 
     #[test]

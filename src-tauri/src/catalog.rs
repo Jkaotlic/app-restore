@@ -59,6 +59,8 @@ pub struct AppRow {
     /// (её и поставит `plan_start`), иначе последняя версия у Apple.
     pub available_version: Option<String>,
     pub install_state: InstallState,
+    /// Сгруженное приложение (с облачком ☁️): `IsPlaceholder = true` на целевом телефоне.
+    pub offloaded: bool,
     /// Только для iPad: флаг каталога или UIDeviceFamily сохранённой копии.
     pub ipad_only: bool,
     /// Категория записи каталога (`RemovedApp::category`); у покупок `None`.
@@ -176,6 +178,26 @@ fn copy_ipad_only(saved: &[SavedIpa], path: Option<&std::path::Path>) -> bool {
         .is_some_and(|s| is_ipad_only(&s.device_family))
 }
 
+/// Версия на целевом телефоне, состояние и признак сгруженного приложения (`IsPlaceholder`).
+/// Сгруженные приложения считаются не установленными (`installed_version = None`,
+/// `install_state = NotInstalled`), но помечаются флагом `offloaded = true`.
+pub(crate) fn target_install_status(
+    installed: Option<&[InstalledApp]>,
+    track_id: i64,
+    bundle_id: &str,
+    available_version: Option<&str>,
+) -> (Option<String>, InstallState, bool) {
+    let Some(found) = installed.and_then(|list| find_installed(list, track_id, bundle_id)) else {
+        return (None, InstallState::NotInstalled, false);
+    };
+    if found.is_placeholder {
+        return (None, InstallState::NotInstalled, true);
+    }
+    let ver = Some(found.version.clone());
+    let state = install_state(ver.as_deref(), available_version);
+    (ver, state, false)
+}
+
 /// Подставляет версии и состояние. `installed = None` — телефона нет: колонки «На iPhone» нет.
 /// `latest`: последние версии у Apple по записям каталога (итоги `check_owned`).
 pub fn apply_versions(
@@ -201,13 +223,8 @@ pub fn apply_versions(
         } else {
             &r.app.bundle_id
         };
-        r.installed_version = installed
-            .and_then(|list| find_installed(list, r.app.id, bundle))
-            .map(|a| a.version.clone());
-        r.install_state = install_state(
-            r.installed_version.as_deref(),
-            r.available_version.as_deref(),
-        );
+        (r.installed_version, r.install_state, r.offloaded) =
+            target_install_status(installed, r.app.id, bundle, r.available_version.as_deref());
     }
 }
 
@@ -253,6 +270,7 @@ pub fn build_rows(
                 color: Some(r.color.clone()),
                 installed_version: None,
                 install_state: InstallState::NotInstalled,
+                offloaded: false,
                 ipad_only,
                 category: Some(r.category()),
                 aliases: r.aliases.clone(),
@@ -280,6 +298,7 @@ pub fn build_rows(
                 installed_version: None,
                 available_version,
                 install_state: InstallState::NotInstalled,
+                offloaded: false,
                 ipad_only,
                 category: None,
                 aliases: vec![],
@@ -521,7 +540,28 @@ mod tests {
             version: version.into(),
             item_id: item,
             purchaser: None,
+            is_placeholder: false,
         }
+    }
+
+    #[test]
+    fn offloaded_app_marks_offloaded_without_installed_version() {
+        let mut r = build_rows(
+            &[removed(492224193, "Сбер")],
+            &HashMap::new(),
+            vec![],
+            Some(&HashSet::new()),
+            &[],
+        );
+        let phone = [InstalledApp {
+            is_placeholder: true,
+            ..inst("ru.sberbank.onlineiphone", "12.14.0", Some(492224193))
+        }];
+        let latest = HashMap::from([(492224193, "14.0.0".into())]);
+        apply_versions(&mut r.rows, Some(&phone), &latest, &[]);
+        assert!(r.rows[0].offloaded);
+        assert_eq!(r.rows[0].installed_version, None);
+        assert_eq!(r.rows[0].install_state, InstallState::NotInstalled);
     }
 
     #[test]

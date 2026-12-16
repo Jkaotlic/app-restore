@@ -55,7 +55,7 @@ import {
   type CellTone,
   type OwnedMap,
 } from "../rows";
-import type { DropDto, FoundVersionDto, HistoryOutcome, HistoryProgress, InstalledDto, OwnedEvent, PrivacyImportDto, PurchasesProgress, RowDto, RowsDto, RunDto, SourceRowsDto, UiError, VersionDto, VersionsDto } from "../types";
+import type { AccountHistoryDto, DropDto, FoundVersionDto, HistoryOutcome, HistoryProgress, InstalledDto, OwnedEvent, PrivacyImportDto, PurchasesProgress, RowDto, RowsDto, RunDto, SourceRowsDto, UiError, VersionDto, VersionsDto } from "../types";
 import { canPickVersion, findOffered, foundMessage, recheckFrom, splitStart, startVersions, tooOldNote, versionLabel, waitText } from "../versions";
 import { HISTORY_HINT, HISTORY_STEPS, historyProgressText, historyResultText, keptHistory, mergeHistoryRows, rememberHistory, takeHistoryForAccount } from "../history";
 
@@ -130,6 +130,7 @@ register("choose", () => {
   let selectedBrand: string | null = null;
   let onlyRemoved = false;
   let onlyUpdates = false;
+  let onlyOffloaded = false;
   let historySort: "date" | "name" = "date";
   let historyRows: RowDto[] = [];
   let historyIds = new Set<number>();
@@ -140,6 +141,7 @@ register("choose", () => {
   function indexHistory(entries: RowDto[]) {
     historyRows = mergeHistoryRows(historyRows, entries);
     historyIds = new Set(historyRows.map((row) => row.track_id));
+    syncHistoryControls();
   }
   function withSaved(base: RowDto[]) {
     return mergeHistoryRows(base, historyRows);
@@ -273,6 +275,7 @@ register("choose", () => {
       onlyMissingPurchases: chip === "history" ? onlyMissing.checked : false,
       purchaseIds,
       onlyUpdates: chip === "phone" ? onlyUpdates : false,
+      onlyOffloaded: chip === "phone" ? onlyOffloaded : false,
       brand: chip === "phone" ? null : selectedBrand,
       historySort,
       owned,
@@ -384,14 +387,28 @@ register("choose", () => {
   // Сначала три шага (что будет), потом окно; пока оно открыто — «Найдено N…», после — итог.
   type HistoryPhase = "idle" | "explain" | "open";
   let historyPhase: HistoryPhase = "idle";
+  let historyFastBusy = false;
   /** Итог захода истории — плашкой сверху списка (строка под блоком внизу, её не видно). */
   let historyNote: { text: string; error: boolean; show: boolean } | null = null;
+  const historyFastBtn = h("button", {
+    class: "btn small",
+    text: "Загрузить быстро",
+    attrs: { type: "button", title: "Напрямую забирает полную историю покупок по годам без повторного входа" },
+    on: { click: safe(() => fetchAccountHistory(false)) },
+  });
   const historyBtn = h("button", {
     class: "btn ghost small",
-    text: "Загрузить историю Apple",
+    text: "Через страницу Apple",
     attrs: { type: "button", "aria-controls": "history-steps" },
     on: { click: () => setHistoryPhase("explain") },
   });
+  const historyFullBtn = h("button", {
+    class: "link",
+    text: "Обновить с 2008",
+    attrs: { type: "button", title: "Перепроверить все годы начиная с 2008 года" },
+    on: { click: safe(() => fetchAccountHistory(true)) },
+  });
+  historyFullBtn.hidden = true;
   const historyOpenBtn = h("button", { class: "btn small", text: "Открыть страницу Apple", attrs: { type: "button" }, on: { click: safe(openHistory) } });
   const historyCancel = h("button", { class: "link", text: "Отмена", attrs: { type: "button" }, on: { click: () => setHistoryPhase("idle", true) } });
   const historyActions = h("div", { class: "hx-actions" }, historyOpenBtn, historyCancel);
@@ -420,10 +437,13 @@ register("choose", () => {
   const historyCard = h(
     "div",
     { class: "find-card" },
-    h("div", { class: "fc-head" }, h("div", { class: "fm-text" }, h("b", { text: "1. История покупок Apple ID" }), h("span", { class: "note", text: HISTORY_NOTE })), h("div", { class: "fc-acts" }, savedShortcut, historyBtn)),
+    h("div", { class: "fc-head" }, h("div", { class: "fm-text" }, h("b", { text: "1. История покупок Apple ID" }), h("span", { class: "note", text: HISTORY_NOTE })), h("div", { class: "fc-acts" }, savedShortcut, historyFastBtn, historyBtn, historyFullBtn)),
     historySteps,
     historyMsg,
   );
+  function syncHistoryControls() {
+    historyFullBtn.hidden = historyIds.size === 0;
+  }
   const privacyBtn = h("button", { class: "btn ghost small", text: "Выбрать CSV или ZIP", attrs: { type: "button" }, on: { click: safe(importPrivacyFile) } });
   const privacyMsg = h("p", { class: "note hx-msg", attrs: { role: "status", "aria-live": "polite" } });
   privacyMsg.hidden = true;
@@ -598,6 +618,82 @@ register("choose", () => {
     }
   }
 
+  async function fetchAccountHistory(full: boolean) {
+    if (left || accountGeneration !== state.account_generation || historyFastBusy) return;
+    historyFastBusy = true;
+    historyNote = null;
+    const prevFast = historyFastBtn.textContent ?? "Загрузить быстро";
+    const prevFull = historyFullBtn.textContent ?? "Обновить с 2008";
+    historyFastBtn.disabled = historyFullBtn.disabled = true;
+    if (full) historyFullBtn.textContent = "Проверяем с 2008…";
+    else historyFastBtn.textContent = "Загружаем…";
+    historyStatus(full ? "Загружаем историю покупок с 2008 года…" : "Загружаем историю по годам…", { busy: true });
+    try {
+      const res = await call<AccountHistoryDto>("fetch_account_history", { full });
+      if (left || accountGeneration !== state.account_generation) return;
+      if (res.auth_fallback) {
+        const fallbackMsg = "Apple попросил подтвердить вход на странице истории — откройте её ниже.";
+        if (findMore.hidden) openFind();
+        setHistoryPhase("explain");
+        historyStatus(fallbackMsg);
+        historyNote = { text: fallbackMsg, error: false, show: false };
+        renderList();
+        return;
+      }
+      if (res.found === 0) {
+        const retryFull = !full && res.years_from > 2008
+          ? [
+              h("button", {
+                class: "link",
+                text: "Проверить с 2008 года",
+                attrs: { type: "button" },
+                on: { click: safe(() => fetchAccountHistory(true)) },
+              }),
+            ]
+          : [];
+        historyMsg.replaceChildren(
+          h("span", { text: `За ${res.years_from}–${res.years_to} новых приложений не нашлось.` }),
+          ...retryFull,
+        );
+        historyMsg.className = "note hx-msg";
+        historyMsg.hidden = false;
+        if (findMore.hidden) {
+          historyNote = { text: `За ${res.years_from}–${res.years_to} новых приложений не нашлось.`, error: false, show: false };
+          renderList();
+        }
+        return;
+      }
+      const accountEmail = state.account?.email ?? null;
+      const synthetic: HistoryOutcome = {
+        rows: res.rows,
+        found: res.found,
+        error: null,
+        account: accountEmail,
+        epoch: 0,
+      };
+      if (accountEmail) state.history = rememberHistory(state.history, synthetic);
+      applyHistoryOutcome(synthetic, true);
+      const yearsSpan = res.years_from === res.years_to ? `${res.years_to}` : `${res.years_from}–${res.years_to}`;
+      const summary = `${historyResultText(res.found, res.added)} (${yearsSpan})`;
+      historyStatus(summary, { show: res.found > 0 });
+      historyNote = { text: summary, error: false, show: res.found > 0 };
+      renderList();
+    } catch (e) {
+      if (left || accountGeneration !== state.account_generation) return;
+      const msg = errorText(asUiError(e));
+      historyStatus(msg, { error: true });
+      if (findMore.hidden) {
+        historyNote = { text: msg, error: true, show: false };
+        renderList();
+      }
+    } finally {
+      historyFastBusy = false;
+      historyFastBtn.disabled = historyFullBtn.disabled = false;
+      historyFastBtn.textContent = prevFast;
+      historyFullBtn.textContent = prevFull;
+    }
+  }
+
   /** Переход к разделу «История Apple ID»: сброс поиска и фильтров, фокус в поиск. */
   function showHistoryGroup() {
     searchRevision++;
@@ -627,6 +723,10 @@ register("choose", () => {
 
   function onHistoryProgress(p: HistoryProgress) {
     if (p.account !== undefined && (p.account?.trim().toLowerCase() ?? null) !== (state.account?.email.trim().toLowerCase() ?? null)) return;
+    if (historyFastBusy) {
+      historyStatus(`Загружаем историю по годам… найдено ${p.found}`, { busy: true });
+      return;
+    }
     if (historyPhase !== "open") setHistoryPhase("open");
     historyStatus(historyProgressText(p.found), { busy: true });
   }
@@ -637,9 +737,10 @@ register("choose", () => {
     if (!t) return;
     historyRows = nextHistory;
     historyIds = new Set(historyRows.map((row) => row.track_id));
+    syncHistoryControls();
     if (showInHistoryCard) {
       setHistoryPhase("idle");
-      historyBtn.textContent = "Найти ещё раз";
+      historyBtn.textContent = "Через страницу Apple";
     }
     rows = t.rows;
     owned = t.owned;
@@ -659,9 +760,10 @@ register("choose", () => {
       if (!t) return;
       historyRows = nextHistory;
       historyIds = new Set(historyRows.map((row) => row.track_id));
+      syncHistoryControls();
       pendingHistoryOutcome = o;
       setHistoryPhase("idle");
-      historyBtn.textContent = "Найти ещё раз";
+      historyBtn.textContent = "Через страницу Apple";
       return;
     }
     applyHistoryOutcome(o);
@@ -738,7 +840,13 @@ register("choose", () => {
         h(
           "span",
           { class: "tt" },
-          h("span", { class: "nm" }, isNewRow(r, state.newIds) ? h("span", { class: "badge-new", text: "Новое" }) : null, r.name),
+          h(
+            "span",
+            { class: "nm" },
+            isNewRow(r, state.newIds) ? h("span", { class: "badge-new", text: "Новое" }) : null,
+            r.offloaded ? h("span", { class: "badge-offloaded", text: "Сгружено ☁️" }) : null,
+            r.name,
+          ),
           h("span", { class: `sub ${sub.tone}`, text: sub.text }),
           chip !== "history" && r.source !== "history" && historyIds.has(r.track_id) ? h("span", { class: "history-origin", text: "Есть в истории Apple ID" }) : null,
           sub.note ? h("span", { class: "rnote", text: sub.note }) : null,
@@ -1369,6 +1477,8 @@ register("choose", () => {
     onlyRemovedBtn.setAttribute("aria-pressed", String(onlyRemoved));
     onlyUpdatesBtn.hidden = !withPhone || chip !== "phone";
     onlyUpdatesBtn.setAttribute("aria-pressed", String(onlyUpdates));
+    onlyOffloadedBtn.hidden = !withPhone || chip !== "phone" || (!onlyOffloaded && !rows.some((r) => Boolean(r.offloaded)));
+    onlyOffloadedBtn.setAttribute("aria-pressed", String(onlyOffloaded));
     compare.hidden = chip !== "history";
     historySortBtn.hidden = chip !== "history";
     historySortBtn.textContent = historySort === "date" ? "Сначала новые" : "По имени";
@@ -1383,6 +1493,7 @@ register("choose", () => {
     selectedBrand = null;
     onlyRemoved = false;
     onlyUpdates = false;
+    onlyOffloaded = false;
     onlyMissing.checked = false;
     limits.clear();
     scheduleStore();
@@ -1500,7 +1611,7 @@ register("choose", () => {
               class: "btn ghost small",
               text: "Проверить историю Apple ID",
               attrs: { type: "button" },
-              on: { click: () => (historyIds.size > 0 ? showHistoryGroup() : openFind()) },
+              on: { click: () => (historyIds.size > 0 ? showHistoryGroup() : void fetchAccountHistory(false)) },
             }),
           );
         }
@@ -1907,8 +2018,9 @@ register("choose", () => {
         selectedBrand = null;
         onlyRemoved = false;
         onlyUpdates = false;
+        onlyOffloaded = false;
         if (chip === "history" && !historyIds.has(matched.track_id)) chip = "available";
-        if (chip === "phone" && matched.installed_version === null) chip = "available";
+        if (chip === "phone" && matched.installed_version === null && !matched.offloaded) chip = "available";
       } else {
         chip = "all";
       }
@@ -1975,6 +2087,7 @@ register("choose", () => {
     on: {
       click: () => {
         onlyUpdates = !onlyUpdates;
+        if (onlyUpdates) onlyOffloaded = false;
         limits.clear();
         list.scrollTop = 0;
         renderList();
@@ -1982,6 +2095,21 @@ register("choose", () => {
     },
   });
   onlyUpdatesBtn.hidden = true;
+  const onlyOffloadedBtn = h("button", {
+    class: "filter-pill",
+    text: "Сгруженные ☁️",
+    attrs: { type: "button", "aria-pressed": "false" },
+    on: {
+      click: () => {
+        onlyOffloaded = !onlyOffloaded;
+        if (onlyOffloaded) onlyUpdates = false;
+        limits.clear();
+        list.scrollTop = 0;
+        renderList();
+      },
+    },
+  });
+  onlyOffloadedBtn.hidden = true;
   const onlyMissing = h("input", { attrs: { type: "checkbox" }, on: { change: () => { limits.clear(); list.scrollTop = 0; renderList(); } } });
   const compareLabel = h("span");
   const compare = h("label", { class: "history-compare" }, onlyMissing, compareLabel);
@@ -2022,7 +2150,7 @@ register("choose", () => {
     "div",
     { class: "search-tools" },
     h("div", { class: "search-entry" }, searchBox, searchLinkBtn, findLink),
-    h("div", { class: "filter-bar" }, onlyRemovedBtn, onlyUpdatesBtn, compare, historySortBtn, found),
+    h("div", { class: "filter-bar" }, onlyRemovedBtn, onlyUpdatesBtn, onlyOffloadedBtn, compare, historySortBtn, found),
     brandBar,
   );
   const main = h("div", { class: "choose-main" }, list, inspector);

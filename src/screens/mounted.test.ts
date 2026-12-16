@@ -1195,4 +1195,70 @@ describe("on-demand checks, disguised search, and simplified choose UI", () => {
     document.querySelector<HTMLButtonElement>('[data-chip="history"]')!.click();
     expect(visibleAppNames()).toContain("Авито");
   });
+
+  it("shows offloaded badge and Сгруженные filter on На iPhone chip", async () => {
+    state.phones = [phone];
+    state.withPhone = true;
+    const offloaded: RowDto = { ...appRow(417281773, "Авито"), offloaded: true, installed_version: null };
+    const normal: RowDto = { ...appRow(310633997, "WhatsApp"), installed_version: "25.1" };
+    standardBackend((cmd) => {
+      if (cmd === "load_catalog_rows") return { rows: [offloaded, normal], ru_check_failed: false, purchases_error: null, source_udid: null };
+      if (cmd === "installed_apps") {
+        return [
+          { bundle_id: "ru.avito.app", name: "Авито", version: "10.0", item_id: 417281773, is_placeholder: true },
+          { bundle_id: "net.whatsapp.WhatsApp", name: "WhatsApp", version: "25.1", item_id: 310633997, is_placeholder: false },
+        ];
+      }
+      return undefined;
+    });
+    await mount("choose");
+    expect(document.querySelector(".badge-offloaded")?.textContent).toBe("Сгружено ☁️");
+
+    document.querySelector<HTMLButtonElement>('[data-chip="phone"]')!.click();
+    expect(visibleAppNames()).toEqual(["Сгружено ☁️Авито", "WhatsApp"]);
+
+    const filterBtn = button("Сгруженные ☁️");
+    expect(filterBtn.hidden).toBe(false);
+    filterBtn.click();
+    expect(visibleAppNames()).toEqual(["Сгружено ☁️Авито"]);
+  });
+
+  it("loads yearly commerce history directly and falls back to web login on auth_fallback", async () => {
+    const zvuk = { ...appRow(833449999, "Звук"), source: "history" as const, purchased_at: "2021-06-15" };
+    let fallbackMode = false;
+    standardBackend((cmd, args) => {
+      if (cmd === "fetch_account_history") {
+        if (fallbackMode) {
+          return { rows: [], found: 0, added: 0, years_from: 2008, years_to: 2026, auth_fallback: true };
+        }
+        return {
+          rows: [zvuk],
+          found: 1,
+          added: 1,
+          years_from: (args as { full?: boolean })?.full ? 2008 : 2021,
+          years_to: 2026,
+          auth_fallback: false,
+        };
+      }
+      return undefined;
+    });
+    await mount("choose");
+    button("Где ещё искать?").click();
+
+    fallbackMode = true;
+    button("Загрузить быстро").click();
+    await flush();
+    expect(document.body.textContent).toContain("Apple попросил подтвердить вход на странице истории");
+    expect(document.querySelector<HTMLElement>("#history-steps")?.hidden).toBe(false);
+
+    fallbackMode = false;
+    button("Загрузить быстро").click();
+    await flush();
+    expect(state.history?.rows.map((r) => r.track_id)).toContain(833449999);
+    expect(document.body.textContent).toContain("2021–2026");
+    expect(button("Обновить с 2008").hidden).toBe(false);
+    button("К поиску").click();
+    document.querySelector<HTMLButtonElement>('[data-chip="history"]')!.click();
+    expect(visibleAppNames()).toContain("Звук");
+  });
 });

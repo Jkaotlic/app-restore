@@ -189,7 +189,7 @@ function shownFor(r: RowDto, query: string): boolean {
 
 /** Есть версия новее: обе версии известны, разные, и на телефоне не новее и не та же (Rust). */
 export function hasNewer(r: RowDto): boolean {
-  return r.installed_version !== null && !!r.available_version && r.installed_version !== r.available_version && r.install_state !== "installed";
+  return !r.offloaded && r.installed_version !== null && !!r.available_version && r.installed_version !== r.available_version && r.install_state !== "installed";
 }
 
 export type Chip = "available" | "removed" | "history" | "phone" | "all";
@@ -209,6 +209,7 @@ export interface FilterOpts {
   onlyMissingPurchases?: boolean;
   purchaseIds?: Set<number> | null;
   onlyUpdates?: boolean;
+  onlyOffloaded?: boolean;
   brand?: string | null;
   historySort?: "date" | "name";
   owned?: OwnedMap;
@@ -261,7 +262,7 @@ function inChip(r: RowDto, chip: Chip, opts: FilterOpts, query: string): boolean
     case "history":
       return opts.historyIds ? opts.historyIds.has(r.track_id) : r.source === "history";
     case "phone":
-      return withPhone && r.installed_version !== null;
+      return withPhone && (r.installed_version !== null || Boolean(r.offloaded));
     case "all":
       return true;
   }
@@ -272,6 +273,7 @@ function matchesFilters(r: RowDto, chip: Chip, query: string, opts: FilterOpts):
   if (opts.brand && !matchesBrand(r, opts.brand)) return false;
   if (opts.onlyRemoved && !(r.removed_from_ru || r.source === "removed")) return false;
   if (chip === "phone" && opts.onlyUpdates && !hasNewer(r)) return false;
+  if (chip === "phone" && opts.onlyOffloaded && !r.offloaded) return false;
   if (chip === "history" && opts.onlyMissingPurchases && opts.purchaseIds?.has(r.track_id)) return false;
   return true;
 }
@@ -521,6 +523,7 @@ export function ownedCell(r: RowDto, s: OwnedState | undefined, toIphone: boolea
 /** Ячейка «На iPhone»: что стоит и какая версия новее. */
 export function phoneCell(r: RowDto, withPhone: boolean): { have: string; newer: string | null } {
   if (!withPhone) return { have: "—", newer: null };
+  if (r.offloaded) return { have: "сгружено ☁️", newer: null };
   if (r.installed_version === null) return { have: "не установлено", newer: null };
   return { have: r.installed_version || "есть", newer: hasNewer(r) ? r.available_version : null };
 }

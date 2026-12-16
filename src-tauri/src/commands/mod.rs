@@ -2888,16 +2888,33 @@ pub struct PrivacyImportDto {
     pub added: usize,
 }
 
-pub(crate) async fn import_privacy_items_inner(
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AccountHistoryDto {
+    pub rows: Vec<RowDto>,
+    pub found: usize,
+    pub added: usize,
+    pub years_from: i32,
+    pub years_to: i32,
+    pub auth_fallback: bool,
+}
+
+#[derive(Clone, Serialize)]
+struct CommerceHistoryProgress {
+    found: usize,
+    account: Option<String>,
+}
+
+pub(crate) async fn import_history_items_inner(
     state: &AppState,
     email: Option<String>,
     epoch: u64,
     history_generation: u64,
     items: Vec<crate::history::Found>,
+    log_label: &str,
 ) -> PrivacyImportDto {
     let found = items.len();
     if items.is_empty() {
-        crate::log::write("history", "privacy import: найдено 0, новых 0");
+        crate::log::write("history", &format!("{log_label}: найдено 0, новых 0"));
         return PrivacyImportDto {
             rows: vec![],
             found: 0,
@@ -2956,9 +2973,155 @@ pub(crate) async fn import_privacy_items_inner(
     }
     crate::log::write(
         "history",
-        &format!("privacy import: найдено {found}, новых {added}"),
+        &format!("{log_label}: найдено {found}, новых {added}"),
     );
     PrivacyImportDto { rows, found, added }
+}
+
+pub(crate) async fn import_privacy_items_inner(
+    state: &AppState,
+    email: Option<String>,
+    epoch: u64,
+    history_generation: u64,
+    items: Vec<crate::history::Found>,
+) -> PrivacyImportDto {
+    import_history_items_inner(
+        state,
+        email,
+        epoch,
+        history_generation,
+        items,
+        "privacy import",
+    )
+    .await
+}
+
+/// Прямая загрузка полной истории покупок Apple по годам (`/commerce/account/purchases`)
+/// без браузера и SAP/Anisette, на cookies текущей сессии `ipatool`. При `401`/`403` или
+/// отсутствии данных сессии возвращает `auth_fallback: true` для мягкого перехода на веб-окно.
+#[tauri::command]
+pub async fn fetch_account_history(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    full: Option<bool>,
+) -> Result<AccountHistoryDto, UiError> {
+    let (email, epoch, history_generation) = loop {
+        let identity = state.account_identity();
+        let generation = identity
+            .0
+            .as_deref()
+            .map(|e| state.history_store.generation(e))
+            .unwrap_or(0);
+        if state.account_identity() == identity {
+            break (identity.0, identity.1, generation);
+        }
+    };
+    let Some(email_str) = email.clone() else {
+        return Err(ui("fetch_account_history", AppError::NotLoggedIn));
+    };
+
+    let current_year = crate::commerce_history::current_utc_year();
+    let since_year = if full == Some(true) {
+        2008
+    } else {
+        let existing = state.history_store.found(&email_str);
+        crate::commerce_history::incremental_since_year(&existing, current_year)
+    };
+
+    let sessions = state.sessions.clone();
+    let raw = state
+        .session
+        .exclusive(move || sessions.read_current_raw())
+        .await
+        .map_err(|e| ui("fetch_account_history", e))?
+        .map_err(|detail| ui("fetch_account_history", AppError::Unknown { detail }))?;
+
+    let Some(session) = raw
+        .account
+        .as_deref()
+        .and_then(crate::commerce_history::parse_account_session)
+    else {
+        return Ok(AccountHistoryDto {
+            rows: vec![],
+            found: 0,
+            added: 0,
+            years_from: since_year,
+            years_to: current_year,
+            auth_fallback: true,
+        });
+    };
+
+    let cookies = raw
+        .cookies
+        .as_deref()
+        .map(crate::commerce_history::parse_cookie_jar)
+        .unwrap_or_default();
+
+    let progress_cb = |found: usize| {
+        if state.account_is_current(email.as_deref(), epoch) {
+            let _ = app.emit_to(
+                "main",
+                "history_progress",
+                CommerceHistoryProgress {
+                    found,
+                    account: email.clone(),
+                },
+            );
+        }
+    };
+
+    match crate::commerce_history::fetch_commerce_history(
+        &session,
+        &cookies,
+        since_year,
+        &progress_cb,
+    )
+    .await
+    {
+        Ok(res) => {
+            let imported = import_history_items_inner(
+                &state,
+                email,
+                epoch,
+                history_generation,
+                res.items,
+                "commerce history",
+            )
+            .await;
+            Ok(AccountHistoryDto {
+                rows: imported.rows,
+                found: imported.found,
+                added: imported.added,
+                years_from: res.years_from,
+                years_to: res.years_to,
+                auth_fallback: false,
+            })
+        }
+        Err(crate::commerce_history::CommerceError::AuthRequired) => {
+            crate::log::write(
+                "history",
+                "commerce history: требуется повторный вход на странице Apple",
+            );
+            Ok(AccountHistoryDto {
+                rows: vec![],
+                found: 0,
+                added: 0,
+                years_from: since_year,
+                years_to: current_year,
+                auth_fallback: true,
+            })
+        }
+        Err(
+            e @ (crate::commerce_history::CommerceError::Network(_)
+            | crate::commerce_history::CommerceError::Parse(_)),
+        ) => {
+            crate::log::write("history", &format!("commerce history: {e}"));
+            Err(ui(
+                "fetch_account_history",
+                AppError::AppleUnavailable { status: None },
+            ))
+        }
+    }
 }
 
 /// «Импорт Apple Privacy (CSV / ZIP)…»: выбирает файл локально и переносит найденные
@@ -3542,6 +3705,7 @@ mod tests {
                     version: "1.0".into(),
                     item_id: Some(123456),
                     purchaser: Some("a@example.com".into()),
+                    is_placeholder: false,
                 })
                 .collect())
         }
